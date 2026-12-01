@@ -8,12 +8,13 @@ use crate::secret::{
     managed_username,
 };
 use crate::store::{
-    AccountRecord, ConfigPaths, QuotaSnapshot, Registry, load_registry, read_user_scope,
-    resolve_selector, save_registry, validate_alias, write_user_scope,
+    AccountRecord, ConfigPaths, QuotaSnapshot, Registry, atomic_write_private, load_registry,
+    read_user_scope, resolve_selector, save_registry, validate_alias, write_user_scope,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListRefreshMode {
@@ -60,6 +61,38 @@ pub struct RefreshSummary {
 pub struct RemoveResult {
     pub removed_emails: Vec<String>,
     pub removed_was_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportReport {
+    pub imported: Vec<String>,
+    pub updated: Vec<String>,
+    pub skipped: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportReport {
+    pub count: usize,
+    pub dir: PathBuf,
+}
+
+pub fn sanitize_export_stem(acc: &AccountRecord, index: usize) -> String {
+    let base = acc.alias.as_deref().unwrap_or(&acc.email);
+    let mut stem: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.is_empty() {
+        stem = format!("account-{:02}", index + 1);
+    }
+    stem
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -901,6 +934,124 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             desktop_running,
             desktop_restarted,
             notes,
+        })
+    }
+
+    pub fn import_path(
+        &self,
+        path: &Path,
+        alias: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ImportReport, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let mut report = ImportReport {
+            imported: Vec::new(),
+            updated: Vec::new(),
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let files: Vec<PathBuf> = if path.is_file() {
+            vec![path.to_path_buf()]
+        } else if path.is_dir() {
+            let mut list: Vec<PathBuf> = std::fs::read_dir(path)
+                .map_err(|e| format!("Failed to read directory {}: {e}", path.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("json"))
+                            .unwrap_or(false)
+                        && p.file_name().and_then(|s| s.to_str()) != Some("registry.json")
+                })
+                .collect();
+            list.sort();
+            list
+        } else {
+            return Err(format!("Import path does not exist: {}", path.display()));
+        };
+
+        let single_file = path.is_file();
+        for file in files {
+            let raw = match std::fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    report.skipped.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
+            };
+            let (cred_raw, user_scope) = match decode_bundle(&raw) {
+                Ok(bundle) => (bundle.credential_raw, bundle.user_scope),
+                Err(_) => {
+                    // Accept raw Antigravity credential JSON too
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                        report.skipped.push(format!("{}: invalid JSON", file.display()));
+                        continue;
+                    };
+                    if val.get("token").is_none() && val.get("id_token_email").is_none() {
+                        report.skipped.push(format!(
+                            "{}: not an Antigravity credential JSON",
+                            file.display()
+                        ));
+                        continue;
+                    }
+                    (raw, None)
+                }
+            };
+            let file_alias = if single_file { alias } else { None };
+            let (idx, existed) = self.upsert_credential_into_store(
+                &mut reg,
+                &cred_raw,
+                user_scope.as_deref(),
+                file_alias,
+                now,
+            )?;
+            if existed {
+                report.updated.push(reg.agy[idx].email.clone());
+            } else {
+                report.imported.push(reg.agy[idx].email.clone());
+            }
+        }
+
+        save_registry(&self.paths.registry_file, &reg)?;
+        Ok(report)
+    }
+
+    pub fn export_to_dir(&self, dir: &Path) -> Result<ExportReport, String> {
+        let reg = load_registry(&self.paths.registry_file)?;
+        if reg.agy.is_empty() {
+            return Err("No saved Antigravity accounts to export.".into());
+        }
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create export directory {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut used_names = BTreeSet::new();
+        let mut count = 0usize;
+        for (i, acc) in reg.agy.iter().enumerate() {
+            let Some(bundle_raw) = self.secrets.get(MANAGED_SERVICE, &agy_key(&acc.id))? else {
+                return Err(format!(
+                    "Account '{}' is missing from the OS keyring; aborting export.",
+                    acc.email
+                ));
+            };
+            let mut stem = sanitize_export_stem(acc, i);
+            if !used_names.insert(stem.clone()) {
+                stem = format!("{stem}-{:02}", i + 1);
+                used_names.insert(stem.clone());
+            }
+            let out_path = dir.join(format!("{stem}.agy.json"));
+            atomic_write_private(&out_path, bundle_raw.as_bytes())?;
+            count += 1;
+        }
+        Ok(ExportReport {
+            count,
+            dir: dir.to_path_buf(),
         })
     }
 }
