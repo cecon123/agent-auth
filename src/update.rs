@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -19,17 +19,15 @@ pub struct UpdateOutcome {
     pub binary_path: String,
 }
 
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-}
-
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    #[serde(default)]
-    assets: Vec<GitHubAsset>,
+pub fn extract_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let without_query = trimmed.split(['?', '#']).next()?;
+    let (_, tag) = without_query.rsplit_once("/releases/tag/")?;
+    let tag = tag.trim_matches('/');
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    Some(tag.to_owned())
 }
 
 pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
@@ -157,10 +155,11 @@ pub fn replace_binary_atomic(target_exe: &Path, new_bytes: &[u8]) -> Result<(), 
     }
 }
 
-fn build_http_agent() -> ureq::Agent {
+fn build_http_agent(max_redirects: u32) -> ureq::Agent {
     let builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
+        .max_redirects(max_redirects)
         .user_agent(format!("agent-auth/{}", env!("CARGO_PKG_VERSION")));
     #[cfg(windows)]
     let builder = builder.tls_config(
@@ -170,6 +169,36 @@ fn build_http_agent() -> ureq::Agent {
             .build(),
     );
     ureq::Agent::new_with_config(builder.build())
+}
+
+fn resolve_latest_release_tag() -> Result<String, String> {
+    // Use github.com/releases/latest redirect instead of api.github.com to avoid
+    // unauthenticated 60 req/hr IP rate limits (HTTP 403).
+    let no_redirect_agent = build_http_agent(0);
+    let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let resp = no_redirect_agent
+        .head(&url)
+        .call()
+        .map_err(|e| format!("Failed to check GitHub Releases: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Err(format!(
+            "No published release found at https://github.com/{GITHUB_REPO}/releases yet. You can update from git with: cargo install --git https://github.com/{GITHUB_REPO} --force"
+        ));
+    }
+    if (300..400).contains(&status) {
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| "GitHub Releases redirect missing Location header".to_owned())?;
+        return extract_tag_from_location(location).ok_or_else(|| {
+            format!(
+                "No published release found at https://github.com/{GITHUB_REPO}/releases yet. You can update from git with: cargo install --git https://github.com/{GITHUB_REPO} --force"
+            )
+        });
+    }
+    Err(format!("GitHub Releases check returned HTTP {status}"))
 }
 
 pub fn run_update(
@@ -193,43 +222,20 @@ pub fn run_update(
         let _ = fs::remove_file(parent.join(format!("{stem}.old")));
     }
 
-    let agent = build_http_agent();
-    let release_url = match version {
+    let tag_name = match version {
         Some(tag) => {
-            let normalized = if tag.starts_with('v') {
+            if tag.starts_with('v') {
                 tag.to_owned()
             } else {
                 format!("v{tag}")
-            };
-            format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{normalized}")
+            }
         }
-        None => format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"),
+        None => resolve_latest_release_tag()?,
     };
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_owned();
 
-    let mut resp = agent
-        .get(&release_url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Failed to check GitHub Releases: {e}"))?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Failed to read GitHub Releases response: {e}"))?;
-    if status == 404 {
-        return Err(format!(
-            "No published release found at https://github.com/{GITHUB_REPO}/releases yet. You can update from git with: cargo install --git https://github.com/{GITHUB_REPO} --force"
-        ));
-    }
-    if !(200..300).contains(&status) {
-        return Err(format!("GitHub Releases API returned HTTP {status}"));
-    }
-
-    let release: GitHubRelease = serde_json::from_str(&body)
-        .map_err(|e| format!("Failed to parse GitHub Release metadata: {e}"))?;
-    let latest_version = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
-
-    let needs_update = force || version.is_some() || is_newer_version(&current_version, &latest_version);
+    let needs_update =
+        force || version.is_some() || is_newer_version(&current_version, &latest_version);
     if check_only || !needs_update {
         return Ok(UpdateOutcome {
             current_version,
@@ -241,35 +247,24 @@ pub fn run_update(
         });
     }
 
-    let binary_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == asset_name)
-        .ok_or_else(|| {
-            format!(
-                "Release {} does not contain asset '{asset_name}'.",
-                release.tag_name
-            )
-        })?;
-    let checksums_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == CHECKSUMS_ASSET)
-        .ok_or_else(|| {
-            format!(
-                "Release {} is missing '{CHECKSUMS_ASSET}' (refusing unverified update).",
-                release.tag_name
-            )
-        })?;
+    let agent = build_http_agent(10);
+    let base_url = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag_name}");
+    let checksums_url = format!("{base_url}/{CHECKSUMS_ASSET}");
+    let binary_url = format!("{base_url}/{asset_name}");
 
     let mut cs_resp = agent
-        .get(&checksums_asset.browser_download_url)
+        .get(&checksums_url)
         .call()
         .map_err(|e| format!("Failed to download {CHECKSUMS_ASSET}: {e}"))?;
-    if !(200..300).contains(&cs_resp.status().as_u16()) {
+    let cs_status = cs_resp.status().as_u16();
+    if cs_status == 404 {
         return Err(format!(
-            "Failed to download {CHECKSUMS_ASSET} (HTTP {})",
-            cs_resp.status().as_u16()
+            "Release {tag_name} is missing '{CHECKSUMS_ASSET}' (or release does not exist)."
+        ));
+    }
+    if !(200..300).contains(&cs_status) {
+        return Err(format!(
+            "Failed to download {CHECKSUMS_ASSET} (HTTP {cs_status})"
         ));
     }
     let checksums_text = cs_resp
@@ -281,13 +276,18 @@ pub fn run_update(
     })?;
 
     let mut bin_resp = agent
-        .get(&binary_asset.browser_download_url)
+        .get(&binary_url)
         .call()
         .map_err(|e| format!("Failed to download {asset_name}: {e}"))?;
-    if !(200..300).contains(&bin_resp.status().as_u16()) {
+    let bin_status = bin_resp.status().as_u16();
+    if bin_status == 404 {
         return Err(format!(
-            "Failed to download {asset_name} (HTTP {})",
-            bin_resp.status().as_u16()
+            "Release {tag_name} does not contain asset '{asset_name}'."
+        ));
+    }
+    if !(200..300).contains(&bin_status) {
+        return Err(format!(
+            "Failed to download {asset_name} (HTTP {bin_status})"
         ));
     }
     let bytes = bin_resp
@@ -314,6 +314,26 @@ pub fn run_update(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_extract_tag_from_location() {
+        assert_eq!(
+            extract_tag_from_location("https://github.com/cecon123/agent-auth/releases/tag/v0.1.0")
+                .as_deref(),
+            Some("v0.1.0")
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/cecon123/agent-auth/releases/tag/v1.2.3?ref=x"
+            )
+            .as_deref(),
+            Some("v1.2.3")
+        );
+        assert_eq!(
+            extract_tag_from_location("https://github.com/cecon123/agent-auth/releases"),
+            None
+        );
+    }
 
     #[test]
     fn test_semver_comparison() {
