@@ -233,11 +233,11 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             }
         }
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
+        Err(format!(
             "Failed to replace {}: {}",
             path.display(),
             last_err.unwrap()
-        ));
+        ))
     }
 
     #[cfg(not(windows))]

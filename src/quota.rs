@@ -131,7 +131,7 @@ pub fn write_capture_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             }
         }
         let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to move capture file: {}", last_err.unwrap()));
+        Err(format!("Failed to move capture file: {}", last_err.unwrap()))
     }
 
     #[cfg(not(windows))]

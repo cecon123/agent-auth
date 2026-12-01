@@ -142,7 +142,7 @@ pub fn replace_binary_atomic(target_exe: &Path, new_bytes: &[u8]) -> Result<(), 
             let _ = fs::remove_file(&tmp);
             return Err(format!("Failed to install updated binary: {e}"));
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
