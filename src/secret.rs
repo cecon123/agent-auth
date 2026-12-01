@@ -7,8 +7,61 @@ pub const ACTIVE_LABEL: &str = "Password for 'antigravity' on 'gemini'";
 pub const MANAGED_SERVICE: &str = "agy-auth";
 
 /// Windows CRED_MAX_CREDENTIAL_BLOB_SIZE is 2560 bytes; keep managed chunks safely below it.
+pub const WIN_MAX_BLOB_SIZE: usize = 2560;
 pub const WIN_CHUNK_SIZE: usize = 2048;
 pub const WIN_CHUNK_PREFIX: &str = "__agy_auth_chunked__:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsWritePlan {
+    /// Chunk payloads to write at `{target}#{i}` BEFORE updating `target`.
+    pub chunks: Vec<String>,
+    /// Final value to write to `target` (either raw payload or chunk header).
+    pub primary_value: String,
+    /// Stale chunk indices to delete AFTER `target` has been atomically updated.
+    pub stale_chunk_indices: Vec<usize>,
+}
+
+pub fn plan_windows_write(
+    service: &str,
+    value: &str,
+    old_chunk_count: Option<usize>,
+) -> Result<WindowsWritePlan, String> {
+    let old_n = old_chunk_count.unwrap_or(0);
+    if service == ACTIVE_SERVICE {
+        if value.len() > WIN_MAX_BLOB_SIZE {
+            return Err(format!(
+                "Active Antigravity credential ({} bytes) exceeds Windows Credential Manager's {WIN_MAX_BLOB_SIZE}-byte limit",
+                value.len()
+            ));
+        }
+        return Ok(WindowsWritePlan {
+            chunks: Vec::new(),
+            primary_value: value.to_owned(),
+            stale_chunk_indices: (0..old_n).collect(),
+        });
+    }
+
+    let chunks = split_for_windows_blob(value);
+    if chunks.len() == 1 {
+        Ok(WindowsWritePlan {
+            chunks: Vec::new(),
+            primary_value: chunks.into_iter().next().unwrap(),
+            stale_chunk_indices: (0..old_n).collect(),
+        })
+    } else {
+        let new_n = chunks.len();
+        let stale = if old_n > new_n {
+            (new_n..old_n).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(WindowsWritePlan {
+            chunks,
+            primary_value: format!("{WIN_CHUNK_PREFIX}{new_n}"),
+            stale_chunk_indices: stale,
+        })
+    }
+}
 
 pub trait SecretStore {
     fn get(&self, service: &str, username: &str) -> Result<Option<String>, String>;
@@ -308,17 +361,20 @@ impl SecretStore for WindowsCredentialStore {
 
     fn set(&self, service: &str, username: &str, label: &str, value: &str) -> Result<(), String> {
         let target = windows_target_name(service, username);
-        Self::delete_chunks(&target)?;
-        let chunks = split_for_windows_blob(value);
-        if chunks.len() == 1 {
-            Self::write_raw(&target, username, label, &chunks[0])
-        } else {
-            for (i, chunk) in chunks.iter().enumerate() {
-                Self::write_raw(&format!("{target}#{i}"), username, label, chunk)?;
-            }
-            let header = format!("{WIN_CHUNK_PREFIX}{}", chunks.len());
-            Self::write_raw(&target, username, label, &header)
+        let old_chunk_count = Self::read_raw(&target)?
+            .and_then(|existing| parse_chunk_header(&existing));
+        let plan = plan_windows_write(service, value, old_chunk_count)?;
+
+        // Write new chunks first, then update primary target, then delete stale surplus chunks
+        // so a partial failure never destroys previously readable data.
+        for (i, chunk) in plan.chunks.iter().enumerate() {
+            Self::write_raw(&format!("{target}#{i}"), username, label, chunk)?;
         }
+        Self::write_raw(&target, username, label, &plan.primary_value)?;
+        for stale_idx in plan.stale_chunk_indices {
+            let _ = Self::delete_raw(&format!("{target}#{stale_idx}"));
+        }
+        Ok(())
     }
 
     fn delete(&self, service: &str, username: &str) -> Result<(), String> {
@@ -403,5 +459,31 @@ mod tests {
         let header = format!("{WIN_CHUNK_PREFIX}{}", chunks.len());
         assert_eq!(parse_chunk_header(&header), Some(chunks.len()));
         assert_eq!(parse_chunk_header("normal-json"), None);
+    }
+
+    #[test]
+    fn test_plan_windows_write_never_chunks_active_and_cleans_surplus_after_write() {
+        // Active credential between 2049..=2560 bytes must NEVER be chunked (go-keyring reads verbatim)
+        let active_2300 = "x".repeat(2300);
+        let plan = plan_windows_write(ACTIVE_SERVICE, &active_2300, None).unwrap();
+        assert_eq!(plan.chunks.len(), 0);
+        assert_eq!(plan.primary_value, active_2300);
+
+        // Active credential > 2560 bytes must return a clear error rather than corrupting active slot
+        let active_3000 = "x".repeat(3000);
+        assert!(plan_windows_write(ACTIVE_SERVICE, &active_3000, None).is_err());
+
+        // Managed credential shrinking from 4 chunks to 2 chunks deletes only surplus indices [2, 3]
+        let managed_3000 = "a".repeat(3000);
+        let plan = plan_windows_write(MANAGED_SERVICE, &managed_3000, Some(4)).unwrap();
+        assert_eq!(plan.chunks.len(), 2);
+        assert_eq!(plan.primary_value, format!("{WIN_CHUNK_PREFIX}2"));
+        assert_eq!(plan.stale_chunk_indices, vec![2, 3]);
+
+        // Managed credential shrinking from 3 chunks to unchunked deletes [0, 1, 2] AFTER primary write
+        let plan = plan_windows_write(MANAGED_SERVICE, "small", Some(3)).unwrap();
+        assert_eq!(plan.chunks.len(), 0);
+        assert_eq!(plan.primary_value, "small");
+        assert_eq!(plan.stale_chunk_indices, vec![0, 1, 2]);
     }
 }

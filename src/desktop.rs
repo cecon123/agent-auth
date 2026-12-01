@@ -71,6 +71,38 @@ pub fn parse_tasklist_pid(csv_output: &str) -> Option<u32> {
     None
 }
 
+pub fn parse_tasklist_window_pids(csv_output: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in csv_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_start_matches('"')
+            .trim_end_matches('"')
+            .split("\",\"")
+            .collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let name = cols[0];
+        let pid_field = cols[1];
+        let title = cols.last().copied().unwrap_or("").trim();
+        if name.eq_ignore_ascii_case("Antigravity.exe")
+            && !title.is_empty()
+            && !title.eq_ignore_ascii_case("N/A")
+        {
+            if let Ok(pid) = pid_field.parse::<u32>() {
+                if pid > 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids
+}
+
 #[cfg(target_os = "linux")]
 impl DesktopControl for PlatformDesktopControl {
     fn detect_pid(&self) -> Option<u32> {
@@ -189,15 +221,41 @@ impl DesktopControl for PlatformDesktopControl {
             return Ok(RestartOutcome::NotRunning);
         };
 
-        let status = Command::new("taskkill")
-            .args(["/IM", "Antigravity.exe"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("Failed to invoke taskkill for Antigravity Desktop: {e}"))?;
-        if !status.success() {
-            return Err("Failed to close Antigravity Desktop gracefully".into());
+        // Close only GUI window-owning Antigravity.exe PIDs so windowless Electron
+        // subprocesses (GPU/renderer/utility) do not trigger false taskkill errors.
+        let window_pids = Command::new("tasklist")
+            .args([
+                "/FI",
+                "IMAGENAME eq Antigravity.exe",
+                "/V",
+                "/FO",
+                "CSV",
+                "/NH",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_tasklist_window_pids(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+
+        if !window_pids.is_empty() {
+            for wp in window_pids {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &wp.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        } else {
+            // Fallback: send WM_CLOSE across matching images; ignore non-zero caused by
+            // windowless helper subprocesses and rely on the exit poll below.
+            let _ = Command::new("taskkill")
+                .args(["/IM", "Antigravity.exe"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -298,5 +356,15 @@ mod tests {
             parse_tasklist_pid("INFO: No tasks are running which match the specified criteria.\r\n"),
             None
         );
+    }
+
+    #[test]
+    fn test_parse_tasklist_window_pids_ignores_windowless_subprocesses() {
+        let csv = concat!(
+            "\"Antigravity.exe\",\"12480\",\"Console\",\"1\",\"185,432 K\",\"Running\",\"HOST\\user\",\"0:01:12\",\"Antigravity\"\r\n",
+            "\"Antigravity.exe\",\"12500\",\"Console\",\"1\",\"42,000 K\",\"Running\",\"HOST\\user\",\"0:00:05\",\"N/A\"\r\n",
+            "\"Antigravity.exe\",\"12510\",\"Console\",\"1\",\"90,000 K\",\"Running\",\"HOST\\user\",\"0:00:10\",\"\"\r\n",
+        );
+        assert_eq!(parse_tasklist_window_pids(csv), vec![12480]);
     }
 }

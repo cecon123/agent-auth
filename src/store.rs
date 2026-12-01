@@ -150,11 +150,29 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("Failed to replace {}: {e}", path.display()));
+                }
+            }
         }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to replace {}: {}",
+            path.display(),
+            last_err.unwrap()
+        ));
     }
 
+    #[cfg(not(windows))]
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Failed to replace {}: {e}", path.display())

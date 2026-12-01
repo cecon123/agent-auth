@@ -115,11 +115,25 @@ pub fn write_capture_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Failed to move capture file: {e}"));
+                }
+            }
         }
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to move capture file: {}", last_err.unwrap()));
     }
 
+    #[cfg(not(windows))]
     fs::rename(&tmp, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Failed to move capture file: {e}")
@@ -134,22 +148,80 @@ impl Drop for TempProbeDir {
     }
 }
 
+struct ChildKillGuard(Box<dyn portable_pty::Child + Send + Sync>);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.0.process_id() {
+            // Terminate the entire PTY session/process group so grandchildren cannot leak
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+            }
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn format_capture_command(exe_str: &str, out_str: &str, is_windows: bool) -> String {
+    if is_windows {
+        // Prefixing `call ` prevents cmd.exe /C from stripping leading/trailing quotes
+        // when the command line contains multiple quoted arguments.
+        format!("call \"{exe_str}\" _capture \"{out_str}\"")
+    } else {
+        let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        format!("{} _capture {}", sq(exe_str), sq(out_str))
+    }
+}
+
 fn build_capture_command(out_path: &Path) -> Result<String, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Failed to locate agy-auth executable: {e}"))?;
-    let exe_str = exe.to_string_lossy();
-    let out_str = out_path.to_string_lossy();
+    Ok(format_capture_command(
+        &exe.to_string_lossy(),
+        &out_path.to_string_lossy(),
+        cfg!(windows),
+    ))
+}
 
+fn build_agy_probe_command(settings: &str) -> CommandBuilder {
     #[cfg(windows)]
     {
-        let e = exe_str.replace('"', "\\\"");
-        let o = out_str.replace('"', "\\\"");
-        Ok(format!("\"{e}\" _capture \"{o}\""))
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let exe = dir.join("agy.exe");
+                if exe.is_file() {
+                    let mut cmd = CommandBuilder::new(exe);
+                    cmd.arg("--settings");
+                    cmd.arg(settings);
+                    return cmd;
+                }
+            }
+            for dir in std::env::split_paths(&path_var) {
+                for ext in ["agy.cmd", "agy.bat"] {
+                    if dir.join(ext).is_file() {
+                        let mut cmd = CommandBuilder::new("cmd.exe");
+                        cmd.arg("/C");
+                        cmd.arg("agy");
+                        cmd.arg("--settings");
+                        cmd.arg(settings);
+                        return cmd;
+                    }
+                }
+            }
+        }
+        let mut cmd = CommandBuilder::new("agy.exe");
+        cmd.arg("--settings");
+        cmd.arg(settings);
+        cmd
     }
     #[cfg(not(windows))]
     {
-        let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        Ok(format!("{} _capture {}", sq(&exe_str), sq(&out_str)))
+        let mut cmd = CommandBuilder::new("agy");
+        cmd.arg("--settings");
+        cmd.arg(settings);
+        cmd
     }
 }
 
@@ -190,21 +262,22 @@ impl QuotaProber for AgyPtyProber {
             })
             .map_err(|e| format!("Failed to allocate PTY for quota probe: {e}"))?;
 
-        let mut cmd = CommandBuilder::new("agy");
-        cmd.arg("--settings");
-        cmd.arg(&settings);
+        let cmd = build_agy_probe_command(&settings);
 
-        let mut child = pair
+        let spawned = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("Failed to launch 'agy' for quota probe (is 'agy' in PATH?): {e}"))?;
+        let mut child_guard = ChildKillGuard(spawned);
         drop(pair.slave);
 
         let mut reader = pair
             .master
             .try_clone_reader()
             .map_err(|e| format!("Failed to open PTY reader: {e}"))?;
-        let drain = std::thread::spawn(move || {
+        // Detached drain thread: avoids blocking indefinitely on join() if a grandchild
+        // inherited the slave PTY fd; exits cleanly as soon as master/slave close.
+        std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
@@ -231,7 +304,7 @@ impl QuotaProber for AgyPtyProber {
                     }
                 }
             }
-            if let Ok(Some(_)) = child.try_wait() {
+            if let Ok(Some(_)) = child_guard.0.try_wait() {
                 if let Ok(raw) = fs::read_to_string(&out_file) {
                     if let Ok(Some(res)) = parse_statusline_payload(&raw, Utc::now()) {
                         found = Some(res);
@@ -242,10 +315,8 @@ impl QuotaProber for AgyPtyProber {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child_guard);
         drop(pair.master);
-        let _ = drain.join();
 
         found.ok_or_else(|| {
             "Timed out waiting for Antigravity quota from 'agy' (session may be unauthenticated or offline)".to_string()
@@ -324,5 +395,24 @@ mod tests {
         let dest = tmp.path().join("probe.json");
         write_capture_atomic(&dest, br#"{"ok":true}"#).unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), r#"{"ok":true}"#);
+        write_capture_atomic(&dest, br#"{"ok":2}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), r#"{"ok":2}"#);
+    }
+
+    #[test]
+    fn test_format_capture_command_windows_cmd_safe_and_unix_quoted() {
+        let win = format_capture_command(
+            r"C:\Users\My User\bin\agy-auth.exe",
+            r"C:\Users\My User\AppData\Local\Temp\out.json",
+            true,
+        );
+        // Must NOT start with '"' so cmd.exe /C never strips outer quotes!
+        assert!(!win.starts_with('"'));
+        assert!(win.starts_with("call "));
+        assert!(win.contains(r#""C:\Users\My User\bin\agy-auth.exe""#));
+        assert!(win.contains(r#""C:\Users\My User\AppData\Local\Temp\out.json""#));
+
+        let unix = format_capture_command("/tmp/my bin/agy-auth", "/tmp/a'b/out.json", false);
+        assert_eq!(unix, "'/tmp/my bin/agy-auth' _capture '/tmp/a'\\''b/out.json'");
     }
 }

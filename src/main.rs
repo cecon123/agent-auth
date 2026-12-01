@@ -18,62 +18,69 @@ fn render_opts() -> RenderOptions {
     }
 }
 
+#[cfg(unix)]
+struct CtrlCGuard {
+    prev: libc::sighandler_t,
+}
+
+#[cfg(unix)]
+impl CtrlCGuard {
+    fn new() -> Self {
+        let prev = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        Self { prev }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CtrlCGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::signal(libc::SIGINT, self.prev);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn windows_ctrl_c_handler(ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT == 0; returning 1 consumes Ctrl+C in parent without affecting child inheritance
+    if ctrl_type == 0 { 1 } else { 0 }
+}
+
+#[cfg(windows)]
+struct CtrlCGuard;
+
+#[cfg(windows)]
+impl CtrlCGuard {
+    fn new() -> Self {
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                Some(windows_ctrl_c_handler),
+                1,
+            );
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CtrlCGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                Some(windows_ctrl_c_handler),
+                0,
+            );
+        }
+    }
+}
+
 fn run_interactive_agy() -> Result<(), String> {
-    #[cfg(unix)]
-    struct SigintIgnoreGuard {
-        prev: libc::sighandler_t,
-    }
-
-    #[cfg(unix)]
-    impl SigintIgnoreGuard {
-        fn new() -> Self {
-            let prev = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-            Self { prev }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for SigintIgnoreGuard {
-        fn drop(&mut self) {
-            unsafe {
-                libc::signal(libc::SIGINT, self.prev);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    struct CtrlIgnoreGuard;
-
-    #[cfg(windows)]
-    impl CtrlIgnoreGuard {
-        fn new() -> Self {
-            unsafe {
-                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
-            }
-            Self
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for CtrlIgnoreGuard {
-        fn drop(&mut self) {
-            unsafe {
-                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    let _guard = SigintIgnoreGuard::new();
-    #[cfg(windows)]
-    let _guard = CtrlIgnoreGuard::new();
-
     let mut cmd = Command::new("agy");
     cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
-    // Restore default SIGINT in child so Ctrl+C interrupts `agy` normally
+    // Restore default SIGINT in child on Unix so Ctrl+C interrupts `agy` normally
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -238,7 +245,7 @@ fn run() -> Result<(), String> {
             restart,
             no_refresh,
         } => {
-            let prep = app.prepare_login(now)?;
+            let prep = app.prepare_login(alias.as_deref(), now)?;
             if let Some(em) = &prep.auto_saved_email {
                 println!("Auto-saved current active account ({em}) before login.");
             }
@@ -250,12 +257,15 @@ fn run() -> Result<(), String> {
             println!(
                 "Opening 'agy' for sign-in. Complete login in your browser, then exit agy (/exit or Ctrl+D) to save."
             );
+            // Keep Ctrl+C guard across BOTH `agy` execution and `finish_login` rollback/save
+            let _ctrl_c_guard = CtrlCGuard::new();
             run_interactive_agy()?;
 
             if !no_refresh && io::stderr().is_terminal() {
                 eprint!("Finalizing login and fetching quota...\r");
             }
             let outcome = app.finish_login(prep, alias.as_deref(), restart, !no_refresh, Utc::now())?;
+            drop(_ctrl_c_guard);
             if !no_refresh && io::stderr().is_terminal() {
                 eprint!("                                      \r");
             }

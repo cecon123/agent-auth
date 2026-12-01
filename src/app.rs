@@ -277,14 +277,19 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         let mut reg = load_registry(&self.paths.registry_file)?;
         let (idx, updated_existing) =
             self.upsert_credential_into_store(&mut reg, &raw, scope.as_deref(), alias, now)?;
+        // Persist registry immediately before running slow quota probe so keyring & registry stay in sync on Ctrl+C
+        save_registry(&self.paths.registry_file, &reg)?;
 
         let quota_warning = if fetch_quota {
-            self.apply_probe_to_account(&mut reg.accounts[idx])
+            let warn = self.apply_probe_to_account(&mut reg.accounts[idx]);
+            if warn.is_none() {
+                save_registry(&self.paths.registry_file, &reg)?;
+            }
+            warn
         } else {
             None
         };
 
-        save_registry(&self.paths.registry_file, &reg)?;
         Ok(SaveResult {
             account: reg.accounts[idx].clone(),
             row_number: idx + 1,
@@ -771,7 +776,13 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         })
     }
 
-    pub fn prepare_login(&self, now: DateTime<Utc>) -> Result<LoginPrep, String> {
+    pub fn prepare_login(&self, alias: Option<&str>, now: DateTime<Utc>) -> Result<LoginPrep, String> {
+        // Validate alias upfront BEFORE mutating keyring or launching browser sign-in
+        if let Some(al) = alias {
+            let reg = load_registry(&self.paths.registry_file)?;
+            validate_alias(al, &reg.accounts, None)?;
+        }
+
         let desktop_running = self.desktop.detect_pid().is_some();
         let active = self.read_active()?;
 
@@ -862,14 +873,17 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             alias,
             now,
         )?;
+        // Persist registry immediately before running slow quota probe so keyring & registry stay in sync
+        save_registry(&self.paths.registry_file, &reg)?;
 
         let mut notes = Vec::new();
         if fetch_quota {
             if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
                 notes.push(format!("Quota refresh warning: {w}"));
+            } else {
+                save_registry(&self.paths.registry_file, &reg)?;
             }
         }
-        save_registry(&self.paths.registry_file, &reg)?;
 
         let (desktop_running, desktop_restarted) =
             self.handle_desktop_after_change(restart, &mut notes)?;
@@ -1116,7 +1130,7 @@ mod tests {
         secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
         write_user_scope(&paths.user_scope_file, Some("scope-a")).unwrap();
 
-        let prep = app.prepare_login(now()).unwrap();
+        let prep = app.prepare_login(None, now()).unwrap();
         assert_eq!(secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap(), None);
         assert!(!paths.user_scope_file.exists());
 
@@ -1128,6 +1142,63 @@ mod tests {
             Some(alice.as_str())
         );
         assert_eq!(read_user_scope(&paths.user_scope_file).unwrap().as_deref(), Some("scope-a"));
+    }
+
+    #[test]
+    fn test_prepare_login_rejects_invalid_alias_before_clearing_active_session() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        app.save_current(Some("personal"), false, now()).unwrap();
+
+        // Purely numeric alias must fail BEFORE clearing active slot
+        assert!(app.prepare_login(Some("01"), now()).is_err());
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(alice.as_str())
+        );
+        // Duplicate alias must also fail BEFORE clearing active slot
+        assert!(app.prepare_login(Some("personal"), now()).is_err());
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(alice.as_str())
+        );
+    }
+
+    #[test]
+    fn test_save_persists_registry_before_quota_probe_runs() {
+        struct InspectingProber {
+            registry_path: std::path::PathBuf,
+        }
+        impl QuotaProber for InspectingProber {
+            fn probe_active(&self) -> Result<ProbeResult, String> {
+                // Registry MUST already be written before the slow probe begins!
+                let reg = load_registry(&self.registry_path).unwrap();
+                assert_eq!(reg.accounts.len(), 1);
+                assert_eq!(reg.accounts[0].email, "alice@gmail.com");
+                Err("simulated Ctrl+C or timeout during probe".into())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = InspectingProber {
+            registry_path: paths.registry_file.clone(),
+        };
+        let app = App::new(paths, &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        let res = app.save_current(Some("alice"), true, now()).unwrap();
+        assert!(res.quota_warning.is_some());
     }
 
     #[test]
@@ -1143,7 +1214,7 @@ mod tests {
         secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice_v1).unwrap();
         app.save_current(Some("personal"), false, now()).unwrap();
 
-        let prep = app.prepare_login(now()).unwrap();
+        let prep = app.prepare_login(None, now()).unwrap();
         // Desktop silently writes a refreshed access token for the SAME account + refresh_token
         let alice_v2 = cred_json("alice@gmail.com", "ya29.refreshed", "1//rt_same");
         secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice_v2).unwrap();
