@@ -8,3 +8,4 @@ pub mod quota;
 pub mod render;
 pub mod secret;
 pub mod store;
+pub mod update;

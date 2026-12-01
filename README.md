@@ -50,13 +50,42 @@ Keep all your personal, work, and team accounts logged in inside your OS native 
 
 ## Installation
 
-### Prerequisites
+### Quick Install (Prebuilt Binary, SHA-256 Verified)
+
+**Linux (x86_64 & ARM64):**
+```sh
+# Install agent-auth to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/cecon123/agent-auth/main/install.sh | sh
+
+# Or install with agy-auth & codex-auth symlinks automatically
+curl -fsSL https://raw.githubusercontent.com/cecon123/agent-auth/main/install.sh | sh -s -- --symlinks
+```
+
+**Windows (PowerShell x86_64):**
+```powershell
+# Install agent-auth.exe to %LOCALAPPDATA%\agent-auth\bin and add to User PATH
+irm https://raw.githubusercontent.com/cecon123/agent-auth/main/install.ps1 | iex
+
+# Or install with agy-auth.exe & codex-auth.exe aliases too
+$env:AGENT_AUTH_SYMLINKS="1"; irm https://raw.githubusercontent.com/cecon123/agent-auth/main/install.ps1 | iex
+```
+
+### Self-Update
+
+Update to the latest GitHub Release anytime (SHA-256 verified):
+
+```bash
+agent-auth update --check     # Check if a newer release is available
+agent-auth update             # Download, verify SHA-256, and replace binary in-place
+agent-auth update --version v0.1.0 --force
+```
+
+### Install from Source (Cargo)
+
 - Rust toolchain (`rustc` / `cargo`) — [rustup.rs](https://rustup.rs)
 - **Linux**: An unlocked Secret Service daemon (GNOME Keyring or KWallet) over D-Bus.
 - **Windows**: Built-in Windows Credential Manager and Windows Schannel TLS (no OpenSSL required).
 - Antigravity CLI (`agy`) and/or Codex CLI (`codex`) installed in `PATH` for login and quota probing.
-
-### Install from GitHub or Source
 
 ```bash
 # Install directly from GitHub
@@ -158,6 +187,7 @@ agent-auth refresh --all     # Refresh quotas across both providers
 | `agent-auth refresh [--all] [--local] [--force] [--json]` | — | Refresh quotas across both providers |
 | `agent-auth agy <subcommand>` | `a` | Antigravity account management |
 | `agent-auth codex <subcommand>` | `c` | OpenAI Codex account management |
+| `agent-auth update [--check] [--version <tag>] [--force] [--json]` | — | Check for or install the latest release from GitHub Releases (SHA-256 verified) |
 | `agent-auth completion <bash\|zsh\|fish\|powershell>` | — | Print shell completion script to stdout |
 
 ### Antigravity Subcommands (`agent-auth agy ...` or `agy-auth ...`)

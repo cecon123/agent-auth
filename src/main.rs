@@ -12,6 +12,7 @@ use agent_auth::render::{
 };
 use agent_auth::secret::platform_secret_store;
 use agent_auth::store::{AccountRecord, ConfigPaths};
+use agent_auth::update::run_update;
 use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, Parser};
 use dialoguer::{Confirm, MultiSelect, Select};
@@ -297,6 +298,46 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if let Commands::Update {
+        check,
+        version,
+        force,
+        json,
+    } = cli.command
+    {
+        if !json && io::stderr().is_terminal() {
+            eprint!("Checking GitHub Releases for agent-auth...\r");
+        }
+        let outcome = run_update(check, version.as_deref(), force)?;
+        if !json && io::stderr().is_terminal() {
+            eprint!("                                          \r");
+        }
+        if json {
+            print_json(&outcome)?;
+        } else if outcome.updated {
+            println!(
+                "Updated agent-auth v{} -> v{} ({})",
+                outcome.current_version, outcome.latest_version, outcome.binary_path
+            );
+        } else if outcome.check_only
+            && agent_auth::update::is_newer_version(
+                &outcome.current_version,
+                &outcome.latest_version,
+            )
+        {
+            println!(
+                "Update available: v{} -> v{} (run 'agent-auth update' to install)",
+                outcome.current_version, outcome.latest_version
+            );
+        } else {
+            println!(
+                "agent-auth is already up to date (v{}).",
+                outcome.current_version
+            );
+        }
+        return Ok(());
+    }
+
     let paths = ConfigPaths::from_env()?;
     let secrets = platform_secret_store();
     let desktop = PlatformDesktopControl::new(paths.desktop_singleton_lock.clone());
@@ -497,7 +538,9 @@ fn run() -> Result<(), String> {
 
         Commands::Agy { command } => handle_agy(command, &agy, now, opts)?,
         Commands::Codex { command } => handle_codex(command, &codex, now, opts)?,
-        Commands::Completion { .. } | Commands::Capture { .. } => unreachable!(),
+        Commands::Completion { .. } | Commands::Update { .. } | Commands::Capture { .. } => {
+            unreachable!()
+        }
     }
 
     Ok(())

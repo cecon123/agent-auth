@@ -84,6 +84,22 @@ pub enum Commands {
         command: CodexCommands,
     },
 
+    /// Check for or install the latest release of agent-auth from GitHub Releases
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v0.2.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstall even if already on the latest version
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print shell completion script to stdout
     Completion {
         /// Target shell
@@ -348,7 +364,7 @@ where
     let first_arg = vec.get(1).map(String::as_str);
     if matches!(
         first_arg,
-        Some("-V" | "--version" | "completion" | "_capture" | "agy" | "codex")
+        Some("-V" | "--version" | "completion" | "update" | "_capture" | "agy" | "codex")
     ) {
         return vec;
     }

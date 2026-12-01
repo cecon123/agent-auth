@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  cargo:
+    name: Cargo (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            mold: true
+          - name: Windows x86_64
+            os: windows-latest
+            mold: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup mold linker (Linux)
+        if: matrix.mold
+        uses: rui314/setup-mold@v1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        env:
+          RUSTFLAGS: ${{ matrix.mold && '-C link-arg=-fuse-ld=mold' || '' }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        env:
+          RUSTFLAGS: ${{ matrix.mold && '-C link-arg=-fuse-ld=mold' || '' }}
+        run: cargo test --locked
+
+  blaze-experimental:
+    name: Blaze Fast Incremental Check (Linux ARM64, experimental)
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache blaze binary and store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/blaze
+            ~/.blaze
+            ~/.cache/blaze
+          key: blaze-arm64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            blaze-arm64-
+
+      - name: Install blaze (indexable-inc/blaze)
+        run: |
+          if ! command -v blaze >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/blaze" ]; then
+            curl -fsSL https://ix.dev/blaze | sh
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run blaze check & test
+        run: |
+          blaze version
+          blaze check
+          blaze test
