@@ -1,0 +1,440 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaBucket {
+    pub remaining_fraction: Option<f64>,
+    pub remaining_amount: Option<f64>,
+    pub reset_time: Option<DateTime<Utc>>,
+    pub reset_in_seconds: Option<i64>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    pub fetched_at: DateTime<Utc>,
+    pub buckets: BTreeMap<String, QuotaBucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub email: String,
+    pub alias: Option<String>,
+    pub auth_method: Option<String>,
+    pub plan_tier: Option<String>,
+    pub quota: Option<QuotaSnapshot>,
+    pub saved_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Registry {
+    pub version: u32,
+    pub accounts: Vec<AccountRecord>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            accounts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPaths {
+    pub registry_file: PathBuf,
+    pub user_scope_file: PathBuf,
+    pub desktop_singleton_lock: PathBuf,
+}
+
+impl ConfigPaths {
+    pub fn from_env() -> Result<Self, String> {
+        let root = resolve_config_root()?;
+        Ok(Self::from_config_root(root))
+    }
+
+    pub fn from_config_root(root: PathBuf) -> Self {
+        Self {
+            registry_file: root.join("agy-auth").join("registry.json"),
+            user_scope_file: root.join("antigravity").join("credential-user-scope"),
+            desktop_singleton_lock: root.join("Antigravity").join("SingletonLock"),
+        }
+    }
+}
+
+fn resolve_config_root() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return Ok(PathBuf::from(appdata));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return Ok(PathBuf::from(profile).join("AppData").join("Roaming"));
+            }
+        }
+        Err("Could not determine config directory (%APPDATA% and %USERPROFILE% are unset)".into())
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return Ok(PathBuf::from(xdg));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return Ok(PathBuf::from(home).join(".config"));
+            }
+        }
+        Err("Could not determine config directory ($XDG_CONFIG_HOME and $HOME are unset)".into())
+    }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{stem}.tmp.{}.{nanos}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write {}: {e}", path.display()));
+    }
+    drop(file);
+
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to replace {}: {e}", path.display())
+    })
+}
+
+pub fn load_registry(path: &Path) -> Result<Registry, String> {
+    if !path.exists() {
+        return Ok(Registry::default());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read registry {}: {e}", path.display()))?;
+    let reg: Registry = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse registry {}: {e}", path.display()))?;
+    Ok(reg)
+}
+
+pub fn save_registry(path: &Path, reg: &Registry) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(reg)
+        .map_err(|e| format!("Failed to serialize registry: {e}"))?;
+    atomic_write_private(path, format!("{json}\n").as_bytes())
+}
+
+pub fn read_user_scope(path: &Path) -> Result<Option<String>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read user scope {}: {e}", path.display()))?;
+    Ok(Some(raw))
+}
+
+pub fn write_user_scope(path: &Path, scope: Option<&str>) -> Result<(), String> {
+    match scope {
+        Some(val) => atomic_write_private(path, val.as_bytes()),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Failed to remove {}: {e}", path.display())),
+        },
+    }
+}
+
+pub fn validate_alias(
+    alias: &str,
+    accounts: &[AccountRecord],
+    exclude_id: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("Alias must be 1 to 32 characters long".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("Alias may only contain letters, digits, '.', '_', or '-'".into());
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Alias cannot be purely numeric (reserved for row numbers)".into());
+    }
+    let lower = trimmed.to_lowercase();
+    for acc in accounts {
+        if exclude_id == Some(acc.id.as_str()) {
+            continue;
+        }
+        if acc.alias.as_deref().map(str::to_lowercase).as_deref() == Some(lower.as_str()) {
+            return Err(format!(
+                "Alias '{trimmed}' is already assigned to {}",
+                acc.email
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_selector(accounts: &[AccountRecord], query: &str) -> Result<usize, String> {
+    if accounts.is_empty() {
+        return Err("No saved accounts. Run 'agy-auth save' or 'agy-auth login' first.".into());
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Account selector cannot be empty. Run 'agy-auth list' to view accounts.".into());
+    }
+
+    // 1. 1-based row number
+    if q.chars().all(|c| c.is_ascii_digit()) {
+        let num = q.parse::<usize>().unwrap_or(0);
+        if num >= 1 && num <= accounts.len() {
+            return Ok(num - 1);
+        }
+        return Err(format!(
+            "Account row '{q}' is out of range (1..={}). Run 'agy-auth list' to view accounts.",
+            accounts.len()
+        ));
+    }
+
+    let q_lower = q.to_lowercase();
+
+    // 2. Exact alias (case-insensitive)
+    if let Some(idx) = accounts
+        .iter()
+        .position(|a| a.alias.as_deref().map(str::to_lowercase).as_deref() == Some(q_lower.as_str()))
+    {
+        return Ok(idx);
+    }
+
+    // 3. Exact email (case-insensitive)
+    let email_matches: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.email.to_lowercase() == q_lower)
+        .map(|(i, _)| i)
+        .collect();
+    if email_matches.len() == 1 {
+        return Ok(email_matches[0]);
+    } else if email_matches.len() > 1 {
+        return Err(format_ambiguous(q, accounts, &email_matches));
+    }
+
+    // 4. Unique substring match on alias or email
+    let sub_matches: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            a.email.to_lowercase().contains(&q_lower)
+                || a.alias
+                    .as_deref()
+                    .map(|al| al.to_lowercase().contains(&q_lower))
+                    .unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    match sub_matches.len() {
+        1 => Ok(sub_matches[0]),
+        0 => Err(format!(
+            "No account matches '{q}'. Run 'agy-auth list' to view saved accounts."
+        )),
+        _ => Err(format_ambiguous(q, accounts, &sub_matches)),
+    }
+}
+
+fn format_ambiguous(query: &str, accounts: &[AccountRecord], indices: &[usize]) -> String {
+    let mut msg = format!("Selector '{query}' is ambiguous. Matching accounts:\n");
+    for &idx in indices {
+        let acc = &accounts[idx];
+        let alias = acc.alias.as_deref().unwrap_or("-");
+        msg.push_str(&format!("  {:02}  {}  {}\n", idx + 1, alias, acc.email));
+    }
+    msg.push_str("Use the row number or exact alias to disambiguate.");
+    msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_account(id: &str, email: &str, alias: Option<&str>) -> AccountRecord {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T21:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        AccountRecord {
+            id: id.into(),
+            email: email.into(),
+            alias: alias.map(Into::into),
+            auth_method: Some("oauth".into()),
+            plan_tier: Some("Google AI Pro".into()),
+            quota: None,
+            saved_at: now,
+            last_used_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn test_registry_atomic_save_load_and_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("agy-auth").join("registry.json");
+
+        assert_eq!(load_registry(&path).unwrap(), Registry::default());
+
+        let now = DateTime::parse_from_rfc3339("2026-12-01T21:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut buckets = BTreeMap::new();
+        buckets.insert(
+            "gemini-5h".to_string(),
+            QuotaBucket {
+                remaining_fraction: Some(0.91),
+                remaining_amount: None,
+                reset_time: Some(now),
+                reset_in_seconds: Some(3600),
+                disabled: false,
+            },
+        );
+        let mut acc = sample_account("alice@gmail.com::oauth", "alice@gmail.com", Some("personal"));
+        acc.quota = Some(QuotaSnapshot { fetched_at: now, buckets });
+        let reg = Registry {
+            version: 1,
+            accounts: vec![acc],
+        };
+
+        save_registry(&path, &reg).unwrap();
+        let loaded = load_registry(&path).unwrap();
+        assert_eq!(loaded, reg);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn test_user_scope_write_and_clear() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("antigravity").join("credential-user-scope");
+
+        assert_eq!(read_user_scope(&path).unwrap(), None);
+        write_user_scope(&path, Some("scope-token-1")).unwrap();
+        assert_eq!(read_user_scope(&path).unwrap().as_deref(), Some("scope-token-1"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        write_user_scope(&path, None).unwrap();
+        assert!(!path.exists());
+        write_user_scope(&path, None).unwrap();
+    }
+
+    #[test]
+    fn test_selector_priority_row_alias_email_substring_and_ambiguous() {
+        let accounts = vec![
+            sample_account("a1", "alice@gmail.com", Some("personal")),
+            sample_account("a2", "alice@company.com", Some("work")),
+            sample_account("a3", "bob@dev.io", None),
+        ];
+
+        assert_eq!(resolve_selector(&accounts, "1").unwrap(), 0);
+        assert_eq!(resolve_selector(&accounts, "02").unwrap(), 1);
+        assert_eq!(resolve_selector(&accounts, "WORK").unwrap(), 1);
+        assert_eq!(resolve_selector(&accounts, "bob@dev.io").unwrap(), 2);
+        assert_eq!(resolve_selector(&accounts, "company").unwrap(), 1);
+
+        let amb = resolve_selector(&accounts, "alice").unwrap_err();
+        assert!(amb.contains("01") && amb.contains("02"));
+        assert!(resolve_selector(&accounts, "0").is_err());
+        assert!(resolve_selector(&accounts, "99").is_err());
+        assert!(resolve_selector(&accounts, "nonexistent").is_err());
+    }
+
+    #[test]
+    fn test_alias_validation() {
+        let accounts = vec![
+            sample_account("a1", "alice@gmail.com", Some("personal")),
+            sample_account("a2", "bob@gmail.com", Some("work")),
+        ];
+
+        assert!(validate_alias("work-2_dev.ok", &accounts, None).is_ok());
+        assert!(validate_alias("", &accounts, None).is_err());
+        assert!(validate_alias(&"a".repeat(33), &accounts, None).is_err());
+        assert!(validate_alias("my work", &accounts, None).is_err());
+        assert!(validate_alias("01", &accounts, None).is_err());
+        assert!(validate_alias("42", &accounts, None).is_err());
+        assert!(validate_alias("WORK", &accounts, None).is_err());
+        assert!(validate_alias("WORK", &accounts, Some("a2")).is_ok());
+    }
+
+    #[test]
+    fn test_config_paths_respects_xdg_config_root() {
+        let root = PathBuf::from("/tmp/custom-config");
+        let paths = ConfigPaths::from_config_root(root.clone());
+        assert_eq!(paths.registry_file, root.join("agy-auth").join("registry.json"));
+        assert_eq!(paths.user_scope_file, root.join("antigravity").join("credential-user-scope"));
+        assert_eq!(paths.desktop_singleton_lock, root.join("Antigravity").join("SingletonLock"));
+    }
+}
