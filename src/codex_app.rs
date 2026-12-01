@@ -1,6 +1,6 @@
 use crate::app::{
     ExportReport, ImportReport, ListState, LoginOutcome, RefreshSummary, RemoveResult, SaveResult,
-    StatusReport, SwitchResult, sanitize_export_stem,
+    StatusReport, SwitchResult, prepare_export_dir, unique_export_stem,
 };
 use crate::codex::{
     CodexApi, ConsumeOutcome, codex_token_status, parse_codex_auth, scan_latest_rollout_quota,
@@ -368,6 +368,30 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         })
     }
 
+    fn sync_active_if_managed(&self, reg: &Registry, active_raw: &str) {
+        if let Ok(parsed) = parse_codex_auth(active_raw) {
+            if reg.codex.iter().any(|a| a.id == parsed.account_id) {
+                let key = codex_key(&parsed.account_id);
+                let existing = self.secrets.get(MANAGED_SERVICE, &key).ok().flatten();
+                if existing.as_deref() != Some(active_raw) {
+                    let _ = self.secrets.set(
+                        MANAGED_SERVICE,
+                        &key,
+                        &codex_label(&parsed.account_id),
+                        active_raw,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn restore_login(&self, prep: &CodexLoginPrep) -> Result<(), String> {
+        if let Some(prev_raw) = &prep.previous_auth_raw {
+            self.write_active_raw(Some(prev_raw))?;
+        }
+        Ok(())
+    }
+
     pub fn list_state(
         &self,
         mode: CodexRefreshMode,
@@ -375,6 +399,9 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
     ) -> Result<ListState, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
         let active_raw = self.read_active_raw()?;
+        if let Some(raw) = active_raw.as_deref() {
+            self.sync_active_if_managed(&reg, raw);
+        }
         let active_parsed = active_raw
             .as_deref()
             .and_then(|raw| parse_codex_auth(raw).ok());
@@ -584,6 +611,9 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         if reg.codex.is_empty() {
             return Err("No saved Codex accounts to refresh.".into());
         }
+        if let Some(raw) = self.read_active_raw()? {
+            self.sync_active_if_managed(&reg, &raw);
+        }
 
         if local {
             let active_id = self
@@ -716,6 +746,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             });
         };
 
+        self.sync_active_if_managed(&reg, &active_raw);
         let parsed = parse_codex_auth(&active_raw)?;
         let t_status = codex_token_status(&parsed, now);
         let email = parsed
@@ -1025,15 +1056,9 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         if reg.codex.is_empty() {
             return Err("No saved Codex accounts to export.".into());
         }
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create export directory {}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
+        prepare_export_dir(dir)?;
 
-        let mut used = BTreeSet::new();
+        let mut used_lower = BTreeSet::new();
         let mut count = 0usize;
         for (i, acc) in reg.codex.iter().enumerate() {
             let Some(raw) = self.secrets.get(MANAGED_SERVICE, &codex_key(&acc.id))? else {
@@ -1042,11 +1067,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     acc.email
                 ));
             };
-            let mut stem = sanitize_export_stem(acc, i);
-            if !used.insert(stem.clone()) {
-                stem = format!("{stem}-{:02}", i + 1);
-                used.insert(stem.clone());
-            }
+            let stem = unique_export_stem(acc, i, &mut used_lower);
             let out_path = dir.join(format!("{stem}.auth.json"));
             atomic_write_private(&out_path, raw.as_bytes())?;
             count += 1;
@@ -1102,13 +1123,12 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             })
             .unwrap_or(true);
 
+        let mut fetched_summary = None;
         let cards: Vec<ResetCreditCard> = if needs_credit_fetch {
             let summary = self
                 .api
                 .fetch_reset_credits(access_token, chatgpt_account_id)?;
-            if let Some(q) = reg.codex[idx].quota.as_mut() {
-                q.reset_credits = Some(summary.clone());
-            }
+            fetched_summary = Some(summary.clone());
             summary.cards
         } else {
             reg.codex[idx]
@@ -1134,34 +1154,74 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             ConsumeOutcome::Reset | ConsumeOutcome::AlreadyRedeemed => {
                 // Best-effort refresh so stored quota & remaining credit cards stay up to date
                 let (refreshed, _) = self.refresh_indices_parallel(&mut reg, &[idx], now);
-                if !refreshed.is_empty() {
-                    save_registry(&self.paths.registry_file, &reg)?;
+                if refreshed.is_empty() {
+                    // Refresh failed: update local cache in place so a retry within 60s
+                    // never picks the already-redeemed card again.
+                    let mut updated_cards = cards.clone();
+                    for c in &mut updated_cards {
+                        if c.id == credit_id {
+                            c.status = "redeemed".into();
+                        }
+                    }
+                    let remaining_local = updated_cards
+                        .iter()
+                        .filter(|c| c.status.eq_ignore_ascii_case("available"))
+                        .count() as i64;
+                    let avail_count = fetched_summary
+                        .as_ref()
+                        .and_then(|s| s.available_count)
+                        .or_else(|| {
+                            reg.codex[idx]
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.reset_credits.as_ref())
+                                .and_then(|rc| rc.available_count)
+                        })
+                        .map(|n| {
+                            if outcome == ConsumeOutcome::Reset {
+                                n.saturating_sub(1)
+                            } else {
+                                n
+                            }
+                        })
+                        .unwrap_or(remaining_local);
+                    let summary = crate::store::ResetCreditsSummary {
+                        available_count: Some(avail_count),
+                        cards: updated_cards,
+                    };
+                    match reg.codex[idx].quota.as_mut() {
+                        Some(q) => q.reset_credits = Some(summary),
+                        None => {
+                            reg.codex[idx].quota = Some(crate::store::QuotaSnapshot {
+                                fetched_at: now,
+                                buckets: std::collections::BTreeMap::new(),
+                                reset_credits: Some(summary),
+                            });
+                        }
+                    }
                 }
-                let updated_cards: Vec<&ResetCreditCard> = reg.codex[idx]
+                save_registry(&self.paths.registry_file, &reg)?;
+
+                let rc = reg.codex[idx]
                     .quota
                     .as_ref()
-                    .and_then(|q| q.reset_credits.as_ref())
-                    .map(|rc| {
-                        rc.cards
+                    .and_then(|q| q.reset_credits.as_ref());
+                let avail_cards: Vec<&ResetCreditCard> = rc
+                    .map(|r| {
+                        r.cards
                             .iter()
                             .filter(|c| {
                                 c.status.eq_ignore_ascii_case("available") && c.id != credit_id
                             })
                             .collect()
                     })
-                    .unwrap_or_else(|| {
-                        cards
-                            .iter()
-                            .filter(|c| {
-                                c.status.eq_ignore_ascii_case("available") && c.id != credit_id
-                            })
-                            .collect()
-                    });
-                let remaining_credits = Some(updated_cards.len() as i64);
-                let next_expires_at = updated_cards
-                    .iter()
-                    .filter_map(|c| c.expires_at)
-                    .min();
+                    .unwrap_or_default();
+                let remaining_credits = if !avail_cards.is_empty() {
+                    Some(avail_cards.len() as i64)
+                } else {
+                    rc.and_then(|r| r.available_count).or(Some(0))
+                };
+                let next_expires_at = avail_cards.iter().filter_map(|c| c.expires_at).min();
                 Ok(CodexResetResult {
                     account: reg.codex[idx].clone(),
                     outcome,
@@ -1414,5 +1474,167 @@ mod tests {
         assert_eq!(res.credit_id, "cred-soon");
         assert_eq!(res.remaining_credits, Some(1));
         assert_eq!(*api.consumed_ids.lock().unwrap(), vec!["cred-soon".to_string()]);
+    }
+
+    #[test]
+    fn test_codex_status_syncs_refreshed_disk_auth_before_api_call() {
+        struct TokenCheckingApi {
+            expected_token: String,
+        }
+        impl CodexApi for TokenCheckingApi {
+            fn fetch_usage(
+                &self,
+                at: &str,
+                _aid: &str,
+                now: DateTime<Utc>,
+            ) -> Result<CodexUsageFetch, String> {
+                if at != self.expected_token {
+                    return Err("HTTP 401 stale keyring token used instead of fresh auth.json".into());
+                }
+                Ok(CodexUsageFetch {
+                    plan_tier: Some("Plus".into()),
+                    quota: QuotaSnapshot {
+                        fetched_at: now,
+                        buckets: BTreeMap::new(),
+                        reset_credits: None,
+                    },
+                })
+            }
+            fn fetch_reset_credits(&self, _at: &str, _aid: &str) -> Result<ResetCreditsSummary, String> {
+                Err("unused".into())
+            }
+            fn fetch_account_name(&self, _at: &str, _aid: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn consume_reset_credit(&self, _: &str, _: &str, _: &str, _: &str) -> Result<ConsumeOutcome, String> {
+                unreachable!()
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("codex"));
+        let secrets = MemorySecretStore::new();
+
+        let fresh_at = jwt(serde_json::json!({"exp": 1990000000, "v": 2}));
+        let api = TokenCheckingApi {
+            expected_token: fresh_at.clone(),
+        };
+        let app = CodexApp::new(paths.clone(), &secrets, &api);
+
+        let stale_raw = auth_json("alice@example.com", "u1", "acc-1", "rt_1");
+        atomic_write_private(&paths.codex_auth_file, stale_raw.as_bytes()).unwrap();
+        app.save_current(Some("alice"), false, now()).unwrap();
+
+        // Simulate Codex CLI refreshing access_token in ~/.codex/auth.json
+        let fresh_raw = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "id_token": jwt(serde_json::json!({
+                    "email": "alice@example.com",
+                    "https://api.openai.com/auth": {
+                        "chatgpt_user_id": "u1",
+                        "chatgpt_account_id": "acc-1",
+                        "chatgpt_plan_type": "plus"
+                    }
+                })),
+                "access_token": fresh_at,
+                "refresh_token": "rt_1",
+                "account_id": "acc-1"
+            }
+        })
+        .to_string();
+        atomic_write_private(&paths.codex_auth_file, fresh_raw.as_bytes()).unwrap();
+
+        let report = app.status(false, false, now()).unwrap();
+        assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+        assert!(report.active_account.unwrap().quota.is_some());
+    }
+
+    #[test]
+    fn test_codex_reset_credit_fallback_count_and_marks_redeemed_on_refresh_failure() {
+        struct FlakyPostRefreshApi {
+            credits_calls: Mutex<usize>,
+        }
+        impl CodexApi for FlakyPostRefreshApi {
+            fn fetch_usage(&self, _: &str, _: &str, _: DateTime<Utc>) -> Result<CodexUsageFetch, String> {
+                Err("transient network error".into())
+            }
+            fn fetch_reset_credits(&self, _: &str, _: &str) -> Result<ResetCreditsSummary, String> {
+                let mut n = self.credits_calls.lock().unwrap();
+                *n += 1;
+                Ok(ResetCreditsSummary {
+                    available_count: Some(2),
+                    cards: vec![
+                        ResetCreditCard {
+                            id: "c1".into(),
+                            status: "available".into(),
+                            expires_at: Some(DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z").unwrap().with_timezone(&Utc)),
+                            title: None,
+                        },
+                        ResetCreditCard {
+                            id: "c2".into(),
+                            status: "available".into(),
+                            expires_at: Some(DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z").unwrap().with_timezone(&Utc)),
+                            title: None,
+                        },
+                    ],
+                })
+            }
+            fn fetch_account_name(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn consume_reset_credit(&self, _: &str, _: &str, _: &str, _: &str) -> Result<ConsumeOutcome, String> {
+                Ok(ConsumeOutcome::Reset)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("codex"));
+        let secrets = MemorySecretStore::new();
+        let api = FlakyPostRefreshApi {
+            credits_calls: Mutex::new(0),
+        };
+        let app = CodexApp::new(paths.clone(), &secrets, &api);
+
+        let a1 = auth_json("alice@example.com", "u1", "acc-1", "rt_1");
+        atomic_write_private(&paths.codex_auth_file, a1.as_bytes()).unwrap();
+        app.save_current(Some("work"), false, now()).unwrap();
+
+        let r1 = app.reset_credit("work", None, now()).unwrap();
+        assert_eq!(r1.credit_id, "c1");
+        assert_eq!(r1.remaining_credits, Some(1));
+
+        // Registry must have recorded c1 as redeemed so an immediate second reset picks c2, NOT c1!
+        let reg = load_registry(&paths.registry_file).unwrap();
+        let cards = &reg.codex[0].quota.as_ref().unwrap().reset_credits.as_ref().unwrap().cards;
+        assert_eq!(cards.iter().find(|c| c.id == "c1").unwrap().status, "redeemed");
+    }
+
+    #[test]
+    fn test_export_avoids_case_insensitive_and_reserved_name_collisions() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_roots(tmp.path().join("cfg"), tmp.path().join("codex"));
+        let secrets = MemorySecretStore::new();
+        let api = MockCodexApi::ok();
+        let app = CodexApp::new(paths.clone(), &secrets, &api);
+
+        let a1 = auth_json("Alice@example.com", "u1", "acc-1", "rt_1");
+        let a2 = auth_json("alice@example.com", "u2", "acc-2", "rt_2");
+        let a3 = auth_json("con", "u3", "acc-3", "rt_3");
+        for raw in [&a1, &a2, &a3] {
+            atomic_write_private(&paths.codex_auth_file, raw.as_bytes()).unwrap();
+            app.save_current(None, false, now()).unwrap();
+        }
+        let export_dir = tmp.path().join("exp");
+        let exp = app.export_to_dir(&export_dir).unwrap();
+        assert_eq!(exp.count, 3);
+        let names: Vec<String> = fs::read_dir(&export_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_lowercase())
+            .collect();
+        let unique_lower: BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique_lower.len(), 3, "case-insensitive collision: {names:?}");
+        assert!(!names.iter().any(|n| n == "con.auth.json"), "Windows reserved name used: {names:?}");
     }
 }

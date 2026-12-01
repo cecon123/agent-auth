@@ -95,13 +95,19 @@ pub struct UreqCodexApi {
 
 impl Default for UreqCodexApi {
     fn default() -> Self {
-        let config = ureq::Agent::config_builder()
+        let builder = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(8)))
             .http_status_as_error(false)
-            .user_agent(format!("agent-auth/{}", env!("CARGO_PKG_VERSION")))
-            .build();
+            .user_agent(format!("agent-auth/{}", env!("CARGO_PKG_VERSION")));
+        #[cfg(windows)]
+        let builder = builder.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        );
         Self {
-            agent: ureq::Agent::new_with_config(config),
+            agent: ureq::Agent::new_with_config(builder.build()),
         }
     }
 }
@@ -354,12 +360,12 @@ pub fn parse_codex_auth(raw: &str) -> Result<ParsedCodexAuth, String> {
         .and_then(|v| v.as_i64())
         .and_then(|ts| DateTime::from_timestamp(ts, 0));
 
-    let has_api_key = parsed
+    let api_key_clean = parsed
         .openai_api_key
         .as_deref()
         .map(str::trim)
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
+        .filter(|s| !s.is_empty());
+    let has_api_key = api_key_clean.is_some();
 
     let auth_mode = parsed
         .auth_mode
@@ -368,7 +374,7 @@ pub fn parse_codex_auth(raw: &str) -> Result<ParsedCodexAuth, String> {
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
         .unwrap_or_else(|| {
-            if access_token.is_some() {
+            if access_token.is_some() || has_refresh_token {
                 "chatgpt".into()
             } else if has_api_key {
                 "apikey".into()
@@ -377,7 +383,11 @@ pub fn parse_codex_auth(raw: &str) -> Result<ParsedCodexAuth, String> {
             }
         });
 
-    if auth_mode == "unknown" && !has_api_key && access_token.is_none() && email.is_none() {
+    if auth_mode == "apikey" {
+        if !has_api_key {
+            return Err("Codex API-key auth file is missing a non-empty OPENAI_API_KEY".into());
+        }
+    } else if access_token.is_none() && !has_refresh_token {
         return Err("JSON file does not contain Codex ChatGPT tokens or OPENAI_API_KEY".into());
     }
 
@@ -386,11 +396,7 @@ pub fn parse_codex_auth(raw: &str) -> Result<ParsedCodexAuth, String> {
         (None, Some(aid), Some(em)) => format!("{}::{aid}", em.to_lowercase()),
         (_, None, Some(em)) => format!("{}::{auth_mode}", em.to_lowercase()),
         _ => {
-            let seed = parsed
-                .openai_api_key
-                .as_deref()
-                .or(refresh_token)
-                .unwrap_or(raw);
+            let seed = api_key_clean.or(refresh_token).unwrap_or(raw);
             let hex = sha256_hex(seed);
             format!("anon-{}", &hex[..12])
         }
@@ -819,6 +825,25 @@ mod tests {
         assert!(parsed.account_id.starts_with("anon-"));
         assert!(parsed.access_token.is_none());
         assert!(!format!("{parsed:?}").contains("sk-test-secret-key"));
+    }
+
+    #[test]
+    fn test_parse_codex_auth_rejects_empty_credentials_and_empty_api_key() {
+        // Logged-out / credential-less JSON must be rejected
+        assert!(parse_codex_auth(r#"{"auth_mode":"apikey","OPENAI_API_KEY":null}"#).is_err());
+        assert!(parse_codex_auth(r#"{"auth_mode":"apikey","OPENAI_API_KEY":"   "}"#).is_err());
+        assert!(parse_codex_auth(r#"{"auth_mode":"chatgpt","tokens":null}"#).is_err());
+
+        // Empty OPENAI_API_KEY alongside distinct refresh tokens must NOT collide on sha256("")
+        let a = parse_codex_auth(
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"","tokens":{"refresh_token":"rt_one"}}"#,
+        )
+        .unwrap();
+        let b = parse_codex_auth(
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"","tokens":{"refresh_token":"rt_two"}}"#,
+        )
+        .unwrap();
+        assert_ne!(a.account_id, b.account_id);
     }
 
     #[test]

@@ -19,10 +19,10 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
-ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "socks-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
-ureq = { version = "3", default-features = false, features = ["native-tls", "socks-proxy"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip", "socks-proxy"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",

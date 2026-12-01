@@ -171,13 +171,16 @@ fn resolve_config_root() -> Result<PathBuf, String> {
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
+            let existed = parent.exists();
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
             #[cfg(unix)]
-            {
+            if !existed {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
+            #[cfg(not(unix))]
+            let _ = existed;
         }
     }
     Ok(())
@@ -289,6 +292,9 @@ pub fn validate_alias(
     let trimmed = alias.trim();
     if trimmed.is_empty() || trimmed.len() > 32 {
         return Err("Alias must be 1 to 32 characters long".into());
+    }
+    if trimmed.starts_with('.') {
+        return Err("Alias cannot start with '.'".into());
     }
     if !trimmed
         .chars()

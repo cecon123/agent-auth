@@ -77,7 +77,40 @@ pub struct ExportReport {
     pub dir: PathBuf,
 }
 
-pub fn sanitize_export_stem(acc: &AccountRecord, index: usize) -> String {
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn unique_export_stem(
+    acc: &AccountRecord,
+    index: usize,
+    used_lower: &mut BTreeSet<String>,
+) -> String {
     let base = acc.alias.as_deref().unwrap_or(&acc.email);
     let mut stem: String = base
         .chars()
@@ -89,10 +122,52 @@ pub fn sanitize_export_stem(acc: &AccountRecord, index: usize) -> String {
             }
         })
         .collect();
+    while stem.starts_with('.') {
+        stem.remove(0);
+    }
     if stem.is_empty() {
         stem = format!("account-{:02}", index + 1);
     }
-    stem
+    if is_windows_reserved_name(&stem) {
+        stem = format!("acct-{stem}");
+    }
+    if used_lower.insert(stem.to_lowercase()) {
+        return stem;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{stem}-{n:02}");
+        if used_lower.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn prepare_export_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to export into symlinked directory: {}",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Export path exists and is not a directory: {}",
+                dir.display()
+            ));
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create export directory {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -859,6 +934,18 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         })
     }
 
+    pub fn restore_login(&self, prep: &LoginPrep) -> Result<(), String> {
+        if let Some(prev_raw) = &prep.previous_active_raw {
+            self.secrets
+                .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, prev_raw)?;
+            write_user_scope(
+                &self.paths.user_scope_file,
+                prep.previous_user_scope.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn finish_login(
         &self,
         prep: LoginPrep,
@@ -1024,14 +1111,8 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         if reg.agy.is_empty() {
             return Err("No saved Antigravity accounts to export.".into());
         }
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create export directory {}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let mut used_names = BTreeSet::new();
+        prepare_export_dir(dir)?;
+        let mut used_lower = BTreeSet::new();
         let mut count = 0usize;
         for (i, acc) in reg.agy.iter().enumerate() {
             let Some(bundle_raw) = self.secrets.get(MANAGED_SERVICE, &agy_key(&acc.id))? else {
@@ -1040,11 +1121,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     acc.email
                 ));
             };
-            let mut stem = sanitize_export_stem(acc, i);
-            if !used_names.insert(stem.clone()) {
-                stem = format!("{stem}-{:02}", i + 1);
-                used_names.insert(stem.clone());
-            }
+            let stem = unique_export_stem(acc, i, &mut used_lower);
             let out_path = dir.join(format!("{stem}.agy.json"));
             atomic_write_private(&out_path, bundle_raw.as_bytes())?;
             count += 1;

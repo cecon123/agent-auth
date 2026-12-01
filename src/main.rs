@@ -82,9 +82,53 @@ impl Drop for CtrlCGuard {
 }
 
 fn run_interactive_cmd(program: &str, args: &[&str], friendly_name: &str) -> Result<(), String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::inherit())
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut use_cmd_shim = false;
+        let mut resolved = None;
+        if let Ok(path_var) = std::env::var("PATH") {
+            let exe_name = format!("{program}.exe");
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(&exe_name);
+                if cand.is_file() {
+                    resolved = Some(cand);
+                    break;
+                }
+            }
+            if resolved.is_none() {
+                for dir in std::env::split_paths(&path_var) {
+                    if dir.join(format!("{program}.cmd")).is_file()
+                        || dir.join(format!("{program}.bat")).is_file()
+                    {
+                        use_cmd_shim = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if use_cmd_shim {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/C").arg(program).args(args);
+            c
+        } else if let Some(exe) = resolved {
+            let mut c = Command::new(exe);
+            c.args(args);
+            c
+        } else {
+            let mut c = Command::new(program);
+            c.args(args);
+            c
+        }
+    };
+
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+
+    cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
@@ -590,7 +634,10 @@ fn handle_agy(
                 "Opening 'agy' for sign-in. Complete login in your browser, then exit agy (/exit or Ctrl+D) to save."
             );
             let _ctrl_c = CtrlCGuard::new();
-            run_interactive_cmd("agy", &[], "Antigravity CLI")?;
+            if let Err(err) = run_interactive_cmd("agy", &[], "Antigravity CLI") {
+                let _ = app.restore_login(&prep);
+                return Err(err);
+            }
             if !no_refresh && io::stderr().is_terminal() {
                 eprint!("Finalizing login and fetching quota...\r");
             }
@@ -894,7 +941,10 @@ fn handle_codex(
                 &["login"]
             };
             let _ctrl_c = CtrlCGuard::new();
-            run_interactive_cmd("codex", args, "Codex CLI")?;
+            if let Err(err) = run_interactive_cmd("codex", args, "Codex CLI") {
+                let _ = app.restore_login(&prep);
+                return Err(err);
+            }
             if !no_refresh && io::stderr().is_terminal() {
                 eprint!("Finalizing Codex login and fetching quota...\r");
             }
