@@ -7,15 +7,15 @@ use agent_auth::codex_app::{CodexApp, CodexRefreshMode};
 use agent_auth::desktop::PlatformDesktopControl;
 use agent_auth::quota::{AgyPtyProber, write_capture_atomic};
 use agent_auth::render::{
-    ProviderListView, RenderOptions, render_account_card, render_picker_item, render_provider_list,
-    render_section_header,
+    ProviderListView, RenderOptions, pick_account_interactive, pick_accounts_multi_interactive,
+    render_account_card, render_provider_list, render_section_header,
 };
 use agent_auth::secret::platform_secret_store;
 use agent_auth::store::{AccountRecord, ConfigPaths};
 use agent_auth::update::run_update;
 use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, Parser};
-use dialoguer::{Confirm, MultiSelect, Select};
+use dialoguer::Confirm;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -170,20 +170,10 @@ fn pick_single_account(
     if accounts.is_empty() {
         return Err("No saved accounts available.".into());
     }
-    let items: Vec<String> = accounts
-        .iter()
-        .enumerate()
-        .map(|(i, a)| render_picker_item(i + 1, a, active_id == Some(a.id.as_str())))
-        .collect();
-    let default_idx = active_id
-        .and_then(|aid| accounts.iter().position(|a| a.id == aid))
-        .unwrap_or(0);
-    let chosen = Select::new()
-        .with_prompt(prompt)
-        .items(&items)
-        .default(default_idx)
-        .interact_opt()
-        .map_err(|e| format!("Interactive selection failed: {e}"))?;
+    let opts = RenderOptions {
+        color: std::env::var_os("NO_COLOR").is_none() && io::stderr().is_terminal(),
+    };
+    let chosen = pick_account_interactive(prompt, accounts, active_id, Utc::now(), opts)?;
     Ok(chosen.map(|idx| (idx + 1).to_string()))
 }
 
@@ -199,16 +189,10 @@ fn pick_multiple_accounts(
     if accounts.is_empty() {
         return Err("No saved accounts to remove.".into());
     }
-    let items: Vec<String> = accounts
-        .iter()
-        .enumerate()
-        .map(|(i, a)| render_picker_item(i + 1, a, active_id == Some(a.id.as_str())))
-        .collect();
-    let chosen = MultiSelect::new()
-        .with_prompt(prompt)
-        .items(&items)
-        .interact_opt()
-        .map_err(|e| format!("Interactive selection failed: {e}"))?;
+    let opts = RenderOptions {
+        color: std::env::var_os("NO_COLOR").is_none() && io::stderr().is_terminal(),
+    };
+    let chosen = pick_accounts_multi_interactive(prompt, accounts, active_id, Utc::now(), opts)?;
     Ok(chosen.map(|idxs| idxs.into_iter().map(|i| (i + 1).to_string()).collect()))
 }
 
@@ -380,8 +364,19 @@ fn run() -> Result<(), String> {
             if !json && !cached && io::stderr().is_terminal() {
                 eprint!("Checking Antigravity & Codex quotas...\r");
             }
-            let agy_state = agy.list_state(agy_mode, force, now)?;
-            let codex_state = codex.list_state(codex_mode, now)?;
+            let (agy_state_res, codex_state_res) = std::thread::scope(|s| {
+                let h_agy = s.spawn(|| agy.list_state(agy_mode, force, now));
+                let h_codex = s.spawn(|| codex.list_state(codex_mode, now));
+                let a = h_agy
+                    .join()
+                    .unwrap_or_else(|_| Err("Antigravity worker panicked".into()));
+                let c = h_codex
+                    .join()
+                    .unwrap_or_else(|_| Err("Codex worker panicked".into()));
+                (a, c)
+            });
+            let agy_state = agy_state_res?;
+            let codex_state = codex_state_res?;
             if !json && !cached && io::stderr().is_terminal() {
                 eprint!("                                      \r");
             }
@@ -474,8 +469,19 @@ fn run() -> Result<(), String> {
             if !json && !cached && io::stderr().is_terminal() {
                 eprint!("Checking active Antigravity & Codex status...\r");
             }
-            let agy_status = agy.status(cached, now)?;
-            let codex_status = codex.status(cached, local, now)?;
+            let (agy_status_res, codex_status_res) = std::thread::scope(|s| {
+                let h_agy = s.spawn(|| agy.status(cached, now));
+                let h_codex = s.spawn(|| codex.status(cached, local, now));
+                let a = h_agy
+                    .join()
+                    .unwrap_or_else(|_| Err("Antigravity status worker panicked".into()));
+                let c = h_codex
+                    .join()
+                    .unwrap_or_else(|_| Err("Codex status worker panicked".into()));
+                (a, c)
+            });
+            let agy_status = agy_status_res?;
+            let codex_status = codex_status_res?;
             if !json && !cached && io::stderr().is_terminal() {
                 eprint!("                                             \r");
             }
@@ -499,8 +505,17 @@ fn run() -> Result<(), String> {
             if !json && io::stderr().is_terminal() {
                 eprint!("Refreshing quotas...\r");
             }
-            let agy_res = agy.refresh(None, all, force, now);
-            let codex_res = codex.refresh(None, true, local, now);
+            let (agy_res, codex_res) = std::thread::scope(|s| {
+                let h_agy = s.spawn(|| agy.refresh(None, all, force, now));
+                let h_codex = s.spawn(|| codex.refresh(None, true, local, now));
+                let a = h_agy
+                    .join()
+                    .unwrap_or_else(|_| Err("Antigravity refresh worker panicked".into()));
+                let c = h_codex
+                    .join()
+                    .unwrap_or_else(|_| Err("Codex refresh worker panicked".into()));
+                (a, c)
+            });
             if !json && io::stderr().is_terminal() {
                 eprint!("                    \r");
             }

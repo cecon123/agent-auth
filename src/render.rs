@@ -1,7 +1,8 @@
 use crate::store::{AccountRecord, QuotaBucket};
 use chrono::{DateTime, Local, Utc};
-use dialoguer::console::measure_text_width;
+use dialoguer::console::{Key, Term, measure_text_width};
 use std::fmt::Write;
+use std::io::Write as IoWrite;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RenderOptions {
@@ -698,6 +699,610 @@ pub fn render_account_list(
     )
 }
 
+pub struct PickerState<'a> {
+    pub title: &'a str,
+    pub accounts: &'a [AccountRecord],
+    pub active_id: Option<&'a str>,
+    pub cursor: usize,
+    pub scroll_offset: usize,
+    pub max_visible: usize,
+    pub selected: Option<&'a [bool]>,
+    pub width: usize,
+    pub now: DateTime<Utc>,
+    pub opts: RenderOptions,
+}
+
+fn is_codex_record(acc: &AccountRecord) -> bool {
+    acc.quota
+        .as_ref()
+        .map(|q| q.buckets.contains_key("codex-5h") || q.buckets.contains_key("codex-weekly"))
+        .unwrap_or(false)
+        || acc.auth_method.as_deref() == Some("chatgpt")
+        || acc.auth_method.as_deref() == Some("apikey")
+}
+
+fn colored_compact_pct(acc: &AccountRecord, key: &str, opts: RenderOptions) -> String {
+    match acc.quota.as_ref().and_then(|q| q.buckets.get(key)) {
+        Some(b) if b.disabled => paint(" dis", RED, opts),
+        Some(b) => match b.remaining_fraction {
+            Some(f) => {
+                let clamped = f.clamp(0.0, 1.0);
+                let pct = (clamped * 100.0).round() as u32;
+                paint(&format!("{pct:>3}%"), pct_text_color(clamped), opts)
+            }
+            None => paint("  - ", GRAY, opts),
+        },
+        None => paint("  - ", GRAY, opts),
+    }
+}
+
+fn picker_border_with_tag(
+    left_corner: char,
+    right_corner: char,
+    tag: Option<&str>,
+    box_w: usize,
+    opts: RenderOptions,
+) -> String {
+    let inner = box_w.saturating_sub(2);
+    if let Some(t) = tag.filter(|s| !s.is_empty()) {
+        let max_tag = inner.saturating_sub(6);
+        if max_tag >= 4 {
+            let trimmed = truncate_to_width(t, max_tag);
+            let tw = measure_text_width(&trimmed);
+            let right_dashes = inner.saturating_sub(tw + 4);
+            let line = format!(
+                "{left_corner}── {trimmed} {}{right_corner}",
+                "─".repeat(right_dashes)
+            );
+            return paint(&line, GRAY, opts);
+        }
+    }
+    let line = format!("{left_corner}{}{right_corner}", "─".repeat(inner));
+    paint(&line, GRAY, opts)
+}
+
+fn picker_box_row(content: &str, inner_w: usize, opts: RenderOptions) -> String {
+    let w = measure_text_width(content);
+    let pad = inner_w.saturating_sub(w);
+    let border = paint("│", GRAY, opts);
+    format!("{border} {content}{} {border}", " ".repeat(pad))
+}
+
+fn picker_box_split(left: &str, right: &str, inner_w: usize, opts: RenderOptions) -> String {
+    let lw = measure_text_width(left);
+    let rw = measure_text_width(right);
+    if rw == 0 {
+        return picker_box_row(left, inner_w, opts);
+    }
+    if lw + rw + 1 > inner_w {
+        return picker_box_row(left, inner_w, opts);
+    }
+    let gap = inner_w - lw - rw;
+    picker_box_row(&format!("{left}{}{right}", " ".repeat(gap)), inner_w, opts)
+}
+
+fn render_picker_preview(
+    acc: &AccountRecord,
+    inner_w: usize,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> String {
+    let Some(snapshot) = &acc.quota else {
+        if acc.auth_method.as_deref() == Some("apikey") {
+            let txt = truncate_to_width("  API Key · metered billing (no subscription quota)", inner_w);
+            return paint(&txt, DIM, opts);
+        }
+        let txt = truncate_to_width("  Quota not fetched yet — run 'agent-auth refresh'", inner_w);
+        return paint(&txt, DIM, opts);
+    };
+
+    let mut segments: Vec<String> = Vec::new();
+    let pairs: &[(&str, &str)] = if is_codex_record(acc) {
+        &[("5h", "codex-5h"), ("Weekly", "codex-weekly")]
+    } else if snapshot.buckets.contains_key("3p-5h") || snapshot.buckets.contains_key("3p-weekly") {
+        &[("Gem 5h", "gemini-5h"), ("Gem W", "gemini-weekly"), ("3P 5h", "3p-5h")]
+    } else {
+        &[("5h", "gemini-5h"), ("Weekly", "gemini-weekly")]
+    };
+
+    let bar_w = if inner_w >= 74 && pairs.len() <= 2 {
+        10
+    } else if inner_w >= 62 && pairs.len() <= 2 {
+        6
+    } else {
+        0
+    };
+    let show_reset = inner_w >= 68 && pairs.len() <= 2;
+
+    for &(lbl, key) in pairs {
+        let Some(b) = snapshot.buckets.get(key) else {
+            continue;
+        };
+        if b.disabled {
+            segments.push(format!("{} {}", paint(lbl, DIM, opts), paint("disabled", RED, opts)));
+            continue;
+        }
+        if let Some(frac) = b.remaining_fraction {
+            let clamped = frac.clamp(0.0, 1.0);
+            let pct = clamped * 100.0;
+            let pct_s = paint(&format!("{pct:>5.1}%"), pct_text_color(clamped), opts);
+            let mut seg = if bar_w > 0 {
+                let bar = render_colored_bar(clamped, bar_w, opts);
+                format!("{} {bar} {pct_s}", paint(lbl, DIM, opts))
+            } else {
+                format!("{} {pct_s}", paint(lbl, DIM, opts))
+            };
+            if show_reset {
+                if let Some(rt) = b.reset_time {
+                    let delta = (rt - now).num_seconds();
+                    if delta > 0 {
+                        seg.push(' ');
+                        seg.push_str(&paint(&format!("↻ {}", format_duration_short(delta)), GRAY, opts));
+                    }
+                }
+            }
+            segments.push(seg);
+        }
+    }
+
+    if segments.is_empty() {
+        let txt = truncate_to_width("  No quota details available", inner_w);
+        return paint(&txt, DIM, opts);
+    }
+
+    let mut line = String::from("  ");
+    for (i, seg) in segments.iter().enumerate() {
+        let sep = if i == 0 { "" } else { "   " };
+        if measure_text_width(&line) + sep.len() + measure_text_width(seg) <= inner_w {
+            line.push_str(sep);
+            line.push_str(seg);
+        }
+    }
+    line
+}
+
+pub fn render_picker_frame(state: &PickerState<'_>) -> Vec<String> {
+    let box_w = state.width.clamp(30, CARD_WIDTH);
+    let inner_w = box_w.saturating_sub(4);
+    let opts = state.opts;
+    let total = state.accounts.len();
+    let visible_count = state.max_visible.min(total);
+    let scroll = state.scroll_offset.min(total.saturating_sub(visible_count));
+
+    let mut lines = Vec::with_capacity(visible_count + 5);
+
+    // 1. Header line (guaranteed <= box_w)
+    let left_hdr = format!("{} {}", paint("✦", BOLD_CYAN, opts), paint(state.title, BOLD, opts));
+    let left_hdr_w = measure_text_width(&left_hdr);
+    let hint_candidates: &[&str] = if state.selected.is_some() {
+        &[
+            "↑↓ move · space toggle · ↵ confirm · esc",
+            "↑↓ · space · ↵ · esc",
+            "↑↓ · ↵",
+        ]
+    } else {
+        &[
+            "↑↓ move · 1-9 jump · ↵ select · esc",
+            "↑↓ · ↵ select · esc",
+            "↑↓ · ↵",
+        ]
+    };
+    let chosen_hint = hint_candidates
+        .iter()
+        .copied()
+        .find(|h| left_hdr_w + 2 + measure_text_width(h) <= box_w);
+    if let Some(h) = chosen_hint {
+        let gap = box_w - left_hdr_w - measure_text_width(h);
+        lines.push(format!("{left_hdr}{}{}", " ".repeat(gap), paint(h, GRAY, opts)));
+    } else {
+        let plain_title = truncate_to_width(&format!("✦ {}", state.title), box_w);
+        lines.push(paint(&plain_title, BOLD, opts));
+    }
+
+    // 2. Top border (with scroll-up indicator if needed)
+    let above_tag = (scroll > 0).then(|| format!("▲ {scroll} above"));
+    lines.push(picker_border_with_tag('╭', '╮', above_tag.as_deref(), box_w, opts));
+
+    // 3. Visible account rows
+    for (row_offset, acc) in state
+        .accounts
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_count)
+    {
+        let is_focused = row_offset == state.cursor;
+        let is_active = state.active_id == Some(acc.id.as_str());
+        let pointer = if is_focused {
+            paint("❯", BOLD_CYAN, opts)
+        } else {
+            " ".to_owned()
+        };
+        let checkbox = match state.selected {
+            Some(sel) if sel.get(row_offset).copied().unwrap_or(false) => {
+                format!("{} ", paint("[✓]", BOLD_GREEN, opts))
+            }
+            Some(_) => format!("{} ", paint("[ ]", GRAY, opts)),
+            None => String::new(),
+        };
+        let dot = if is_active {
+            paint("●", BOLD_GREEN, opts)
+        } else {
+            paint("○", GRAY, opts)
+        };
+        let idx_str = if is_focused {
+            paint(&format!("#{:02}", row_offset + 1), BOLD_CYAN, opts)
+        } else {
+            paint(&format!("#{:02}", row_offset + 1), GRAY, opts)
+        };
+
+        // Build right side (quota + optional short plan badge), adapting to box_w
+        let quota_right = if acc.auth_method.as_deref() == Some("apikey") && acc.quota.is_none() {
+            paint("API Key", DIM, opts)
+        } else if is_codex_record(acc) {
+            let c5 = colored_compact_pct(acc, "codex-5h", opts);
+            let cw = colored_compact_pct(acc, "codex-weekly", opts);
+            let rc = acc
+                .quota
+                .as_ref()
+                .and_then(|q| q.reset_credits.as_ref())
+                .and_then(|r| r.available_count)
+                .filter(|&n| n > 0)
+                .map(|n| format!(" {}", paint(&format!("✦{n}"), CYAN, opts)))
+                .unwrap_or_default();
+            format!(
+                "{} {c5}  {} {cw}{rc}",
+                paint("5h", GRAY, opts),
+                paint("W", GRAY, opts)
+            )
+        } else {
+            let g5 = colored_compact_pct(acc, "gemini-5h", opts);
+            let gw = colored_compact_pct(acc, "gemini-weekly", opts);
+            let has_3p = acc
+                .quota
+                .as_ref()
+                .map(|q| q.buckets.contains_key("3p-5h") || q.buckets.contains_key("3p-weekly"))
+                .unwrap_or(false);
+            if has_3p && inner_w >= 64 {
+                let t5 = colored_compact_pct(acc, "3p-5h", opts);
+                format!(
+                    "{} {g5}  {} {t5}",
+                    paint("Gem", GRAY, opts),
+                    paint("3P", GRAY, opts)
+                )
+            } else {
+                format!(
+                    "{} {g5}  {} {gw}",
+                    paint("5h", GRAY, opts),
+                    paint("W", GRAY, opts)
+                )
+            }
+        };
+
+        let prefix = format!("{pointer} {checkbox}{dot} {idx_str}  ");
+        let prefix_w = measure_text_width(&prefix);
+
+        let short_tier = acc
+            .plan_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("Google AI ").unwrap_or(s));
+        let candidate_full = if let Some(tier) = short_tier {
+            let badge = paint(&format!("[{}]", truncate_to_width(tier, 10)), MAGENTA, opts);
+            format!("{badge}  {quota_right}")
+        } else {
+            quota_right.clone()
+        };
+        let right = if prefix_w + measure_text_width(&candidate_full) + 10 <= inner_w {
+            candidate_full
+        } else if prefix_w + measure_text_width(&quota_right) + 10 <= inner_w {
+            quota_right
+        } else {
+            String::new()
+        };
+
+        let right_w = measure_text_width(&right);
+        let id_budget = inner_w
+            .saturating_sub(prefix_w + right_w + if right_w > 0 { 2 } else { 0 });
+
+        let identity_styled = if let Some(al) = acc.alias.as_deref().filter(|s| !s.trim().is_empty()) {
+            let al_w = measure_text_width(al);
+            let email_budget = id_budget.saturating_sub(al_w + 2);
+            if email_budget >= 6 {
+                let email_s = truncate_to_width(&acc.email, email_budget);
+                let al_c = paint(al, BOLD_CYAN, opts);
+                let em_c = if is_focused {
+                    paint(&email_s, BOLD, opts)
+                } else {
+                    paint(&email_s, DIM, opts)
+                };
+                format!("{al_c}  {em_c}")
+            } else {
+                let comb = truncate_to_width(&format!("{al}  {}", acc.email), id_budget);
+                if is_focused {
+                    paint(&comb, BOLD_CYAN, opts)
+                } else {
+                    comb
+                }
+            }
+        } else {
+            let email_s = truncate_to_width(&acc.email, id_budget);
+            if is_focused {
+                paint(&email_s, BOLD, opts)
+            } else if is_active {
+                email_s
+            } else {
+                paint(&email_s, DIM, opts)
+            }
+        };
+
+        let left = format!("{prefix}{identity_styled}");
+        lines.push(picker_box_split(&left, &right, inner_w, opts));
+    }
+
+    // 4. Divider (with scroll-down indicator if needed)
+    let below = total.saturating_sub(scroll + visible_count);
+    let below_tag = (below > 0).then(|| format!("▼ {below} below"));
+    lines.push(picker_border_with_tag('├', '┤', below_tag.as_deref(), box_w, opts));
+
+    // 5. Highlighted account live preview row
+    let preview = state
+        .accounts
+        .get(state.cursor)
+        .map(|acc| render_picker_preview(acc, inner_w, state.now, opts))
+        .unwrap_or_default();
+    lines.push(picker_box_row(&preview, inner_w, opts));
+
+    // 6. Bottom border (with highlighted account plan/workspace badge if present)
+    let footer_tag = state.accounts.get(state.cursor).and_then(|acc| {
+        let mut parts = Vec::new();
+        if let Some(badge) = format_plan_badge(acc) {
+            parts.push(badge.trim_matches(['[', ']']).to_owned());
+        }
+        if state.active_id == Some(acc.id.as_str()) {
+            parts.push("★ active".into());
+        }
+        if let Some(q) = &acc.quota {
+            parts.push(format!("updated {}", format_age(q.fetched_at, state.now)));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    });
+    lines.push(picker_border_with_tag('╰', '╯', footer_tag.as_deref(), box_w, opts));
+
+    lines
+}
+
+struct CursorRestoreGuard<'a>(&'a Term);
+
+impl Drop for CursorRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.show_cursor();
+    }
+}
+
+fn draw_picker_frame(term: &Term, lines: &[String], prev_lines: usize) -> Result<usize, String> {
+    let mut buf = String::new();
+    if prev_lines > 0 {
+        let _ = write!(buf, "\r\x1b[{prev_lines}A");
+    }
+    for line in lines {
+        buf.push_str("\x1b[2K");
+        buf.push_str(line);
+        buf.push_str("\r\n");
+    }
+    if lines.len() < prev_lines {
+        let extra = prev_lines - lines.len();
+        for _ in 0..extra {
+            buf.push_str("\x1b[2K\r\n");
+        }
+        let _ = write!(buf, "\x1b[{extra}A");
+    }
+    let mut handle = term;
+    handle
+        .write_all(buf.as_bytes())
+        .and_then(|_| handle.flush())
+        .map_err(|e| format!("Failed to draw interactive picker: {e}"))?;
+    Ok(lines.len())
+}
+
+fn clear_picker_frame(term: &Term, prev_lines: usize) {
+    if prev_lines == 0 {
+        return;
+    }
+    let mut buf = String::new();
+    let _ = write!(buf, "\r\x1b[{prev_lines}A");
+    for _ in 0..prev_lines {
+        buf.push_str("\x1b[2K\r\n");
+    }
+    let _ = write!(buf, "\r\x1b[{prev_lines}A");
+    let mut handle = term;
+    let _ = handle.write_all(buf.as_bytes()).and_then(|_| handle.flush());
+}
+
+pub fn pick_account_interactive(
+    title: &str,
+    accounts: &[AccountRecord],
+    active_id: Option<&str>,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> Result<Option<usize>, String> {
+    if accounts.is_empty() {
+        return Err("No saved accounts available.".into());
+    }
+    let term = Term::stderr();
+    let _ = term.hide_cursor();
+    let _cursor_guard = CursorRestoreGuard(&term);
+
+    let mut cursor = active_id
+        .and_then(|aid| accounts.iter().position(|a| a.id == aid))
+        .unwrap_or(0);
+    let mut scroll_offset = 0usize;
+    let mut prev_lines = 0usize;
+
+    loop {
+        let (rows, cols) = term.size();
+        // Strictly < terminal width so NO line can ever autowrap and corrupt lines above
+        let width = (cols as usize).saturating_sub(1).clamp(30, CARD_WIDTH);
+        let max_visible = (rows as usize).saturating_sub(7).clamp(3, accounts.len());
+        if cursor < scroll_offset {
+            scroll_offset = cursor;
+        } else if cursor >= scroll_offset + max_visible {
+            scroll_offset = cursor + 1 - max_visible;
+        }
+
+        let frame = render_picker_frame(&PickerState {
+            title,
+            accounts,
+            active_id,
+            cursor,
+            scroll_offset,
+            max_visible,
+            selected: None,
+            width,
+            now,
+            opts,
+        });
+        prev_lines = draw_picker_frame(&term, &frame, prev_lines)?;
+
+        match term.read_key() {
+            Ok(Key::ArrowUp) | Ok(Key::Char('k')) => {
+                cursor = if cursor == 0 {
+                    accounts.len() - 1
+                } else {
+                    cursor - 1
+                };
+            }
+            Ok(Key::ArrowDown) | Ok(Key::Char('j')) => {
+                cursor = (cursor + 1) % accounts.len();
+            }
+            Ok(Key::Home) | Ok(Key::Char('g')) => {
+                cursor = 0;
+            }
+            Ok(Key::End) | Ok(Key::Char('G')) => {
+                cursor = accounts.len() - 1;
+            }
+            Ok(Key::Char(ch @ '1'..='9')) => {
+                let target = (ch as usize) - ('1' as usize);
+                if target < accounts.len() {
+                    cursor = target;
+                }
+            }
+            Ok(Key::Enter) => {
+                clear_picker_frame(&term, prev_lines);
+                return Ok(Some(cursor));
+            }
+            Ok(Key::Escape) | Ok(Key::Char('q')) => {
+                clear_picker_frame(&term, prev_lines);
+                return Ok(None);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                clear_picker_frame(&term, prev_lines);
+                return Ok(None);
+            }
+            Err(e) => {
+                clear_picker_frame(&term, prev_lines);
+                return Err(format!("Interactive selection failed: {e}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn pick_accounts_multi_interactive(
+    title: &str,
+    accounts: &[AccountRecord],
+    active_id: Option<&str>,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> Result<Option<Vec<usize>>, String> {
+    if accounts.is_empty() {
+        return Err("No saved accounts available.".into());
+    }
+    let term = Term::stderr();
+    let _ = term.hide_cursor();
+    let _cursor_guard = CursorRestoreGuard(&term);
+
+    let mut cursor = 0usize;
+    let mut scroll_offset = 0usize;
+    let mut selected = vec![false; accounts.len()];
+    let mut prev_lines = 0usize;
+
+    loop {
+        let (rows, cols) = term.size();
+        let width = (cols as usize).saturating_sub(1).clamp(30, CARD_WIDTH);
+        let max_visible = (rows as usize).saturating_sub(7).clamp(3, accounts.len());
+        if cursor < scroll_offset {
+            scroll_offset = cursor;
+        } else if cursor >= scroll_offset + max_visible {
+            scroll_offset = cursor + 1 - max_visible;
+        }
+
+        let frame = render_picker_frame(&PickerState {
+            title,
+            accounts,
+            active_id,
+            cursor,
+            scroll_offset,
+            max_visible,
+            selected: Some(&selected),
+            width,
+            now,
+            opts,
+        });
+        prev_lines = draw_picker_frame(&term, &frame, prev_lines)?;
+
+        match term.read_key() {
+            Ok(Key::ArrowUp) | Ok(Key::Char('k')) => {
+                cursor = if cursor == 0 {
+                    accounts.len() - 1
+                } else {
+                    cursor - 1
+                };
+            }
+            Ok(Key::ArrowDown) | Ok(Key::Char('j')) => {
+                cursor = (cursor + 1) % accounts.len();
+            }
+            Ok(Key::Char(' ')) => {
+                selected[cursor] = !selected[cursor];
+            }
+            Ok(Key::Char('a')) => {
+                let all_checked = selected.iter().all(|&b| b);
+                selected.fill(!all_checked);
+            }
+            Ok(Key::Char(ch @ '1'..='9')) => {
+                let target = (ch as usize) - ('1' as usize);
+                if target < accounts.len() {
+                    cursor = target;
+                    selected[target] = !selected[target];
+                }
+            }
+            Ok(Key::Enter) => {
+                clear_picker_frame(&term, prev_lines);
+                let indices: Vec<usize> = selected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &checked)| checked.then_some(i))
+                    .collect();
+                return Ok(Some(indices));
+            }
+            Ok(Key::Escape) | Ok(Key::Char('q')) => {
+                clear_picker_frame(&term, prev_lines);
+                return Ok(None);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                clear_picker_frame(&term, prev_lines);
+                return Ok(None);
+            }
+            Err(e) => {
+                clear_picker_frame(&term, prev_lines);
+                return Err(format!("Interactive selection failed: {e}"));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn render_picker_item(index_1based: usize, acc: &AccountRecord, is_active: bool) -> String {
     let dot = if is_active { "●" } else { "○" };
     let identity = match acc.alias.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -933,6 +1538,76 @@ mod tests {
         let card = render_account_card(0, &acc, true, now, RenderOptions { color: false });
         assert!(card.contains("-- │"));
         assert!(!card.contains("#00"));
+    }
+
+    #[test]
+    fn test_render_picker_frame_never_exceeds_width_across_terminal_sizes() {
+        let now = dt("2026-12-01T14:00:00Z");
+        let mut acc1 = full_account(now);
+        acc1.email = "bloom.reedy4g+very.long.email.address@icloud.com".into();
+        acc1.alias = Some("Bắp Cải".into());
+        let mut acc2 = full_account(now);
+        acc2.id = "team@example.com::chatgpt".into();
+        acc2.email = "mrcatcat1996@gmail.com".into();
+        acc2.alias = None;
+        acc2.auth_method = Some("chatgpt".into());
+        acc2.plan_tier = Some("Team".into());
+        acc2.account_name = Some("CongMinhTeam".into());
+        let mut cb = BTreeMap::new();
+        cb.insert(
+            "codex-5h".into(),
+            QuotaBucket {
+                remaining_fraction: Some(1.0),
+                remaining_amount: None,
+                reset_time: Some(now + Duration::minutes(293)),
+                reset_in_seconds: Some(293 * 60),
+                disabled: false,
+            },
+        );
+        cb.insert(
+            "codex-weekly".into(),
+            QuotaBucket {
+                remaining_fraction: Some(0.04),
+                remaining_amount: None,
+                reset_time: Some(now + Duration::hours(40)),
+                reset_in_seconds: Some(40 * 3600),
+                disabled: false,
+            },
+        );
+        acc2.quota = Some(QuotaSnapshot {
+            fetched_at: now,
+            buckets: cb,
+            reset_credits: None,
+        });
+        let accounts = vec![acc1, acc2];
+        let sel = vec![true, false];
+
+        for width in [36usize, 50, 65, 79, 84, 120] {
+            for color in [false, true] {
+                for multi in [false, true] {
+                    let frame = render_picker_frame(&PickerState {
+                        title: "Switch Codex Account",
+                        accounts: &accounts,
+                        active_id: Some("team@example.com::chatgpt"),
+                        cursor: 1,
+                        scroll_offset: 0,
+                        max_visible: 5,
+                        selected: multi.then_some(sel.as_slice()),
+                        width,
+                        now,
+                        opts: RenderOptions { color },
+                    });
+                    let expected_max = width.clamp(30, CARD_WIDTH);
+                    for line in &frame {
+                        let w = measure_text_width(line);
+                        assert!(
+                            w <= expected_max,
+                            "picker line exceeded width {expected_max} (got {w}, color={color}, multi={multi}): {line:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

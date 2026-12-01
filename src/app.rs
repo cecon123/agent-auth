@@ -9,7 +9,8 @@ use crate::secret::{
 };
 use crate::store::{
     AccountRecord, ConfigPaths, QuotaSnapshot, Registry, atomic_write_private, load_registry,
-    read_user_scope, resolve_selector, save_registry, validate_alias, write_user_scope,
+    read_user_scope, resolve_selector, save_registry, save_registry_agy, validate_alias,
+    write_user_scope,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -441,7 +442,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                         if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                             warnings.push(w);
                         } else {
-                            save_registry(&self.paths.registry_file, &reg)?;
+                            save_registry_agy(&self.paths.registry_file, &reg.agy)?;
                         }
                     }
                 }
@@ -451,7 +452,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
-                        save_registry(&self.paths.registry_file, &reg)?;
+                        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
                     }
                 }
             }
@@ -745,7 +746,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         }
 
         let _ = now;
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
         Ok(RefreshSummary {
             refreshed_emails,
             warnings,
@@ -846,7 +847,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
-                        save_registry(&self.paths.registry_file, &reg)?;
+                        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
                     }
                 }
             }

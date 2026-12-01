@@ -9,7 +9,7 @@ use crate::codex::{
 use crate::secret::{MANAGED_SERVICE, Provider, SecretStore, managed_username};
 use crate::store::{
     AccountRecord, ConfigPaths, Registry, ResetCreditCard, atomic_write_private, load_registry,
-    resolve_selector, save_registry, validate_alias,
+    resolve_selector, save_registry, save_registry_codex, validate_alias,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -201,6 +201,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             idx: usize,
             email: String,
             creds: Option<(String, String)>,
+            need_account_name: bool,
             pre_err: Option<String>,
         }
         type RefreshFetchResult = Result<(crate::codex::CodexUsageFetch, Option<String>), String>;
@@ -209,6 +210,12 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             .iter()
             .map(|&idx| {
                 let acc = &reg.codex[idx];
+                let need_account_name = acc.account_name.is_none()
+                    && (acc.quota.is_none()
+                        || !matches!(
+                            acc.plan_tier.as_deref(),
+                            Some("Free") | Some("Plus") | Some("Pro")
+                        ));
                 let raw_opt = match self.secrets.get(MANAGED_SERVICE, &codex_key(&acc.id)) {
                     Ok(v) => v,
                     Err(e) => {
@@ -216,6 +223,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                             idx,
                             email: acc.email.clone(),
                             creds: None,
+                            need_account_name: false,
                             pre_err: Some(e),
                         };
                     }
@@ -225,6 +233,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         idx,
                         email: acc.email.clone(),
                         creds: None,
+                        need_account_name: false,
                         pre_err: Some("missing from OS keyring".into()),
                     };
                 };
@@ -235,6 +244,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                             idx,
                             email: acc.email.clone(),
                             creds: None,
+                            need_account_name: false,
                             pre_err: Some(e),
                         };
                     }
@@ -244,6 +254,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         idx,
                         email: acc.email.clone(),
                         creds: None,
+                        need_account_name: false,
                         pre_err: None,
                     };
                 }
@@ -252,12 +263,14 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         idx,
                         email: acc.email.clone(),
                         creds: Some((at, aid)),
+                        need_account_name,
                         pre_err: None,
                     },
                     _ => RefreshJob {
                         idx,
                         email: acc.email.clone(),
                         creds: None,
+                        need_account_name: false,
                         pre_err: Some("missing ChatGPT access_token or account_id".into()),
                     },
                 }
@@ -275,9 +288,26 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     continue; // API-key account: skip silently
                 };
                 let api = self.api;
+                let need_name = job.need_account_name;
                 let h = s.spawn(move || {
-                    let mut fetched = api.fetch_usage(&at, &aid, now)?;
-                    if let Ok(credits) = api.fetch_reset_credits(&at, &aid) {
+                    let (usage_res, credits_opt, account_name) = std::thread::scope(|inner| {
+                        let h_usage = inner.spawn(|| api.fetch_usage(&at, &aid, now));
+                        let h_credits = inner.spawn(|| api.fetch_reset_credits(&at, &aid));
+                        let h_name = need_name.then(|| inner.spawn(|| api.fetch_account_name(&at, &aid)));
+
+                        let usage = match h_usage.join() {
+                            Ok(r) => r,
+                            Err(_) => Err("usage worker panicked".into()),
+                        };
+                        let credits = h_credits.join().ok().and_then(|r| r.ok());
+                        let name = h_name
+                            .and_then(|hn| hn.join().ok())
+                            .and_then(|r| r.ok())
+                            .flatten();
+                        (usage, credits, name)
+                    });
+                    let mut fetched = usage_res?;
+                    if let Some(credits) = credits_opt {
                         let avail = credits.available_count.or_else(|| {
                             fetched
                                 .quota
@@ -290,7 +320,6 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                             cards: credits.cards,
                         });
                     }
-                    let account_name = api.fetch_account_name(&at, &aid).ok().flatten();
                     Ok((fetched, account_name))
                 });
                 handles.push((job.idx, job.email, Some(h), None));
@@ -422,7 +451,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                                 reg.codex[idx].plan_tier = Some(t);
                             }
                             reg.codex[idx].quota = Some(fetched.quota);
-                            save_registry(&self.paths.registry_file, &reg)?;
+                            save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                         }
                         Ok(None) => {}
                         Err(w) => warnings.push(w),
@@ -447,7 +476,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     let (refreshed, warns) =
                         self.refresh_indices_parallel(&mut reg, &stale_indices, now);
                     if !refreshed.is_empty() {
-                        save_registry(&self.paths.registry_file, &reg)?;
+                        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                     }
                     warnings.extend(warns);
                 }
@@ -458,7 +487,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     let (refreshed, warns) =
                         self.refresh_indices_parallel(&mut reg, &all_indices, now);
                     if !refreshed.is_empty() {
-                        save_registry(&self.paths.registry_file, &reg)?;
+                        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                     }
                     warnings.extend(warns);
                 }
@@ -632,7 +661,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         reg.codex[idx].plan_tier = Some(t);
                     }
                     reg.codex[idx].quota = Some(fetched.quota);
-                    save_registry(&self.paths.registry_file, &reg)?;
+                    save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                     return Ok(RefreshSummary {
                         refreshed_emails: vec![reg.codex[idx].email.clone()],
                         warnings: Vec::new(),
@@ -659,7 +688,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         let (refreshed_emails, warnings) =
             self.refresh_indices_parallel(&mut reg, &target_indices, now);
         if !refreshed_emails.is_empty() {
-            save_registry(&self.paths.registry_file, &reg)?;
+            save_registry_codex(&self.paths.registry_file, &reg.codex)?;
         }
         Ok(RefreshSummary {
             refreshed_emails,
@@ -763,7 +792,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         reg.codex[idx].plan_tier = Some(t);
                     }
                     reg.codex[idx].quota = Some(fetched.quota);
-                    save_registry(&self.paths.registry_file, &reg)?;
+                    save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                 }
             } else if !cached {
                 let is_stale = reg.codex[idx]
@@ -775,7 +804,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     let (refreshed, warns) =
                         self.refresh_indices_parallel(&mut reg, &[idx], now);
                     if !refreshed.is_empty() {
-                        save_registry(&self.paths.registry_file, &reg)?;
+                        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                     }
                     warnings.extend(warns);
                 }

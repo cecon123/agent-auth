@@ -300,7 +300,7 @@ impl QuotaProber for AgyPtyProber {
                         break;
                     }
                     let started = *first_quota_at.get_or_insert_with(Instant::now);
-                    if started.elapsed() >= Duration::from_millis(600) {
+                    if started.elapsed() >= Duration::from_millis(350) {
                         break;
                     }
                 }
@@ -313,7 +313,7 @@ impl QuotaProber for AgyPtyProber {
                 }
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(25));
         }
 
         drop(child_guard);

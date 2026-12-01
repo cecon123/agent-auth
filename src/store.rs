@@ -4,7 +4,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaBucket {
@@ -197,7 +202,8 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{stem}.tmp.{}.{nanos}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{stem}.tmp.{}.{nanos}.{seq}", std::process::id()));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -259,7 +265,26 @@ pub fn load_registry(path: &Path) -> Result<Registry, String> {
 }
 
 pub fn save_registry(path: &Path, reg: &Registry) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let json = serde_json::to_string_pretty(reg)
+        .map_err(|e| format!("Failed to serialize registry: {e}"))?;
+    atomic_write_private(path, format!("{json}\n").as_bytes())
+}
+
+pub fn save_registry_agy(path: &Path, agy: &[AccountRecord]) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_registry(path)?;
+    reg.agy = agy.to_vec();
+    let json = serde_json::to_string_pretty(&reg)
+        .map_err(|e| format!("Failed to serialize registry: {e}"))?;
+    atomic_write_private(path, format!("{json}\n").as_bytes())
+}
+
+pub fn save_registry_codex(path: &Path, codex: &[AccountRecord]) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = load_registry(path)?;
+    reg.codex = codex.to_vec();
+    let json = serde_json::to_string_pretty(&reg)
         .map_err(|e| format!("Failed to serialize registry: {e}"))?;
     atomic_write_private(path, format!("{json}\n").as_bytes())
 }
