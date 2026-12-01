@@ -215,12 +215,20 @@ impl QuotaProber for AgyPtyProber {
 
         let deadline = Instant::now() + self.timeout;
         let mut found: Option<ProbeResult> = None;
+        let mut first_quota_at: Option<Instant> = None;
 
         while Instant::now() < deadline {
             if let Ok(raw) = fs::read_to_string(&out_file) {
                 if let Ok(Some(res)) = parse_statusline_payload(&raw, Utc::now()) {
+                    let has_tier = res.plan_tier.is_some();
                     found = Some(res);
-                    break;
+                    if has_tier {
+                        break;
+                    }
+                    let started = *first_quota_at.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= Duration::from_millis(600) {
+                        break;
+                    }
                 }
             }
             if let Ok(Some(_)) = child.try_wait() {

@@ -185,7 +185,12 @@ pub fn render_account_card(
 ) -> String {
     let mut out = String::new();
 
-    let idx_str = paint(&format!("{index_1based:02}"), BOLD, opts);
+    let idx_label = if index_1based == 0 {
+        "--".to_owned()
+    } else {
+        format!("{index_1based:02}")
+    };
+    let idx_str = paint(&idx_label, BOLD, opts);
     let dot = if is_active {
         paint("●", BOLD_GREEN, opts)
     } else {
@@ -537,6 +542,14 @@ mod tests {
         assert!(!out.contains("\x1b["), "must not contain ANSI codes when color=false");
         assert!(out.contains("unsaved@gmail.com"));
         assert!(out.contains("agy-auth save"));
+    }
+
+    #[test]
+    fn test_render_unsaved_card_uses_dash_row_not_zero() {
+        let now = dt("2026-12-01T14:00:00Z");
+        let acc = full_account(now);
+        let card = render_account_card(0, &acc, true, now, RenderOptions { color: false });
+        assert!(card.starts_with("  --  ●"));
     }
 
     #[test]

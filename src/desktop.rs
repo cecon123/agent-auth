@@ -32,8 +32,8 @@ pub fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
 pub fn is_antigravity_main_cmdline(cmdline_nul: &[u8]) -> bool {
     let args: Vec<&str> = cmdline_nul
         .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
         .filter_map(|s| std::str::from_utf8(s).ok())
+        .flat_map(|s| s.split_whitespace())
         .collect();
     let Some(exe) = args.first() else {
         return false;
@@ -269,6 +269,13 @@ mod tests {
     fn test_is_antigravity_main_cmdline() {
         assert!(is_antigravity_main_cmdline(
             b"/opt/antigravity/antigravity\0--remote-debugging-port=0\0"
+        ));
+        // Real Linux Electron rewrites argv into a single space-separated cmdline string
+        assert!(is_antigravity_main_cmdline(
+            b"/opt/antigravity/antigravity --remote-debugging-port=0\0"
+        ));
+        assert!(!is_antigravity_main_cmdline(
+            b"/opt/antigravity/antigravity --type=zygote --no-zygote-sandbox\0"
         ));
         assert!(!is_antigravity_main_cmdline(
             b"/opt/antigravity/antigravity\0--type=zygote\0"
