@@ -1,14 +1,22 @@
 use agent_auth::app::{App, ListRefreshMode, LoginOutcome};
-use agent_auth::cli::{AliasAction, Cli, Commands};
+use agent_auth::cli::{
+    AgyCommands, AliasAction, Cli, CodexCommands, Commands, normalize_multicall_args,
+};
+use agent_auth::codex::UreqCodexApi;
+use agent_auth::codex_app::{CodexApp, CodexRefreshMode};
 use agent_auth::desktop::PlatformDesktopControl;
 use agent_auth::quota::{AgyPtyProber, write_capture_atomic};
-use agent_auth::render::{RenderOptions, render_account_card, render_account_list, render_picker_item};
+use agent_auth::render::{
+    ProviderListView, RenderOptions, render_account_card, render_picker_item, render_provider_list,
+    render_section_header,
+};
 use agent_auth::secret::platform_secret_store;
 use agent_auth::store::{AccountRecord, ConfigPaths};
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, Parser};
 use dialoguer::{Confirm, MultiSelect, Select};
 use std::io::{self, IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 fn render_opts() -> RenderOptions {
@@ -42,7 +50,6 @@ impl Drop for CtrlCGuard {
 
 #[cfg(windows)]
 unsafe extern "system" fn windows_ctrl_c_handler(ctrl_type: u32) -> i32 {
-    // CTRL_C_EVENT == 0; returning 1 consumes Ctrl+C in parent without affecting child inheritance
     if ctrl_type == 0 { 1 } else { 0 }
 }
 
@@ -74,13 +81,13 @@ impl Drop for CtrlCGuard {
     }
 }
 
-fn run_interactive_agy() -> Result<(), String> {
-    let mut cmd = Command::new("agy");
-    cmd.stdin(std::process::Stdio::inherit())
+fn run_interactive_cmd(program: &str, args: &[&str], friendly_name: &str) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
-    // Restore default SIGINT in child on Unix so Ctrl+C interrupts `agy` normally
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -94,7 +101,7 @@ fn run_interactive_agy() -> Result<(), String> {
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to launch 'agy' (is Antigravity CLI installed in PATH?): {e}"))?;
+        .map_err(|e| format!("Failed to launch '{program}' (is {friendly_name} installed in PATH?): {e}"))?;
     let _ = child.wait();
     Ok(())
 }
@@ -106,8 +113,130 @@ fn print_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
     Ok(())
 }
 
+fn pick_single_account(
+    prompt: &str,
+    accounts: &[AccountRecord],
+    active_id: Option<&str>,
+    usage_hint: &str,
+) -> Result<Option<String>, String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(format!("Missing account selector in non-interactive mode. Usage: {usage_hint}"));
+    }
+    if accounts.is_empty() {
+        return Err("No saved accounts available.".into());
+    }
+    let items: Vec<String> = accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| render_picker_item(i + 1, a, active_id == Some(a.id.as_str())))
+        .collect();
+    let default_idx = active_id
+        .and_then(|aid| accounts.iter().position(|a| a.id == aid))
+        .unwrap_or(0);
+    let chosen = Select::new()
+        .with_prompt(prompt)
+        .items(&items)
+        .default(default_idx)
+        .interact_opt()
+        .map_err(|e| format!("Interactive selection failed: {e}"))?;
+    Ok(chosen.map(|idx| (idx + 1).to_string()))
+}
+
+fn pick_multiple_accounts(
+    prompt: &str,
+    accounts: &[AccountRecord],
+    active_id: Option<&str>,
+    usage_hint: &str,
+) -> Result<Option<Vec<String>>, String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(format!("Missing account selector in non-interactive mode. Usage: {usage_hint}"));
+    }
+    if accounts.is_empty() {
+        return Err("No saved accounts to remove.".into());
+    }
+    let items: Vec<String> = accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| render_picker_item(i + 1, a, active_id == Some(a.id.as_str())))
+        .collect();
+    let chosen = MultiSelect::new()
+        .with_prompt(prompt)
+        .items(&items)
+        .interact_opt()
+        .map_err(|e| format!("Interactive selection failed: {e}"))?;
+    Ok(chosen.map(|idxs| idxs.into_iter().map(|i| (i + 1).to_string()).collect()))
+}
+
+fn confirm_remove_all(provider_name: &str, yes: bool) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() {
+        return Err("Refusing 'remove --all' without --yes in non-interactive mode.".into());
+    }
+    Confirm::new()
+        .with_prompt(format!("Remove ALL saved {provider_name} accounts from agent-auth?"))
+        .default(false)
+        .interact()
+        .map_err(|e| format!("Confirmation failed: {e}"))
+}
+
+fn print_status_block(
+    title: &str,
+    provider_cmd: &str,
+    report: &agent_auth::app::StatusReport,
+    show_desktop: bool,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) {
+    print!("{}", render_section_header(title, report.total_saved, opts));
+    for w in &report.warnings {
+        eprintln!("Warning ({provider_cmd}): {w}");
+    }
+    match (&report.active_account, &report.active_email) {
+        (Some(acc), _) => {
+            let row = report.active_row_number.unwrap_or(1);
+            print!("{}", render_account_card(row, acc, true, now, opts));
+        }
+        (None, Some(email)) => {
+            let temp_acc = AccountRecord {
+                id: email.clone(),
+                email: email.clone(),
+                alias: None,
+                auth_method: None,
+                plan_tier: report.unsaved_plan_tier.clone(),
+                account_name: None,
+                quota: report.unsaved_quota.clone(),
+                saved_at: now,
+                last_used_at: Some(now),
+            };
+            println!(
+                "  Active session is not saved yet (run 'agent-auth {provider_cmd} save')."
+            );
+            print!("{}", render_account_card(0, &temp_acc, true, now, opts));
+        }
+        (None, None) => {
+            println!("  No active session found.");
+        }
+    }
+    let tok = report
+        .token_status
+        .map(|s| format!("{s:?}").to_lowercase())
+        .unwrap_or_else(|| "none".into());
+    if show_desktop {
+        let desktop_state = if report.desktop_running { "running" } else { "not running" };
+        println!(
+            "  Saved: {} · Token: {} · Desktop: {}\n",
+            report.total_saved, tok, desktop_state
+        );
+    } else {
+        println!("  Saved: {} · Token: {}\n", report.total_saved, tok);
+    }
+}
+
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    let args = normalize_multicall_args(std::env::args());
+    let cli = Cli::parse_from(args);
 
     if let Commands::Capture { output } = cli.command {
         let mut buf = Vec::new();
@@ -120,7 +249,7 @@ fn run() -> Result<(), String> {
 
     if let Commands::Completion { shell } = cli.command {
         let mut cmd = Cli::command();
-        clap_complete::generate(shell, &mut cmd, "agy-auth", &mut io::stdout());
+        clap_complete::generate(shell, &mut cmd, "agent-auth", &mut io::stdout());
         return Ok(());
     }
 
@@ -128,12 +257,216 @@ fn run() -> Result<(), String> {
     let secrets = platform_secret_store();
     let desktop = PlatformDesktopControl::new(paths.desktop_singleton_lock.clone());
     let prober = AgyPtyProber::default();
-    let app = App::new(paths, &secrets, &desktop, &prober);
+    let codex_api = UreqCodexApi::default();
+    let agy = App::new(paths.clone(), &secrets, &desktop, &prober);
+    let codex = CodexApp::new(paths, &secrets, &codex_api);
     let now = Utc::now();
     let opts = render_opts();
 
     match cli.command {
         Commands::List {
+            active,
+            refresh,
+            refresh_all,
+            cached,
+            local,
+            force,
+            json,
+        } => {
+            let agy_mode = if cached {
+                ListRefreshMode::Cached
+            } else if refresh_all {
+                ListRefreshMode::RefreshAll
+            } else if refresh {
+                ListRefreshMode::RefreshActive
+            } else {
+                ListRefreshMode::AutoStale60s
+            };
+            let codex_mode = if cached {
+                CodexRefreshMode::Cached
+            } else if local {
+                CodexRefreshMode::Local
+            } else if refresh || refresh_all {
+                CodexRefreshMode::ForceAll
+            } else {
+                CodexRefreshMode::AutoStale60s
+            };
+
+            if !json && !cached && io::stderr().is_terminal() {
+                eprint!("Checking Antigravity & Codex quotas...\r");
+            }
+            let agy_state = agy.list_state(agy_mode, force, now)?;
+            let codex_state = codex.list_state(codex_mode, now)?;
+            if !json && !cached && io::stderr().is_terminal() {
+                eprint!("                                      \r");
+            }
+
+            if json {
+                print_json(&serde_json::json!({
+                    "agy": agy_state,
+                    "codex": codex_state,
+                }))?;
+                return Ok(());
+            }
+
+            for w in &agy_state.warnings {
+                eprintln!("Warning (agy): {w}");
+            }
+            for w in &codex_state.warnings {
+                eprintln!("Warning (codex): {w}");
+            }
+
+            if active {
+                print!("{}", render_section_header("Antigravity (agy)", agy_state.accounts.len(), opts));
+                if let Some((i, a)) = agy_state
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| agy_state.active_id.as_deref() == Some(a.id.as_str()))
+                {
+                    print!("{}", render_account_card(i + 1, a, true, now, opts));
+                } else if let Some(em) = &agy_state.unsaved_active_email {
+                    println!("  Active session ({em}) is not saved yet (run 'agent-auth agy save').");
+                } else {
+                    println!("  No active Antigravity session.");
+                }
+                println!();
+
+                print!("{}", render_section_header("Codex (codex)", codex_state.accounts.len(), opts));
+                if let Some((i, a)) = codex_state
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| codex_state.active_id.as_deref() == Some(a.id.as_str()))
+                {
+                    print!("{}", render_account_card(i + 1, a, true, now, opts));
+                } else if let Some(em) = &codex_state.unsaved_active_email {
+                    println!("  Active session ({em}) is not saved yet (run 'agent-auth codex save').");
+                } else {
+                    println!("  No active Codex session.");
+                }
+            } else {
+                print!(
+                    "{}",
+                    render_provider_list(
+                        &ProviderListView {
+                            provider_title: "Antigravity (agy)",
+                            provider_cmd: "agy",
+                            accounts: &agy_state.accounts,
+                            active_id: agy_state.active_id.as_deref(),
+                            unsaved_active_email: agy_state.unsaved_active_email.as_deref(),
+                            show_tip: false,
+                        },
+                        now,
+                        opts,
+                    )
+                );
+                print!(
+                    "{}",
+                    render_provider_list(
+                        &ProviderListView {
+                            provider_title: "Codex (codex)",
+                            provider_cmd: "codex",
+                            accounts: &codex_state.accounts,
+                            active_id: codex_state.active_id.as_deref(),
+                            unsaved_active_email: codex_state.unsaved_active_email.as_deref(),
+                            show_tip: false,
+                        },
+                        now,
+                        opts,
+                    )
+                );
+                println!("Tip: 'agent-auth agy switch' · 'agent-auth codex switch' · 'agent-auth codex import'");
+            }
+        }
+
+        Commands::Status {
+            cached,
+            local,
+            json,
+        } => {
+            if !json && !cached && io::stderr().is_terminal() {
+                eprint!("Checking active Antigravity & Codex status...\r");
+            }
+            let agy_status = agy.status(cached, now)?;
+            let codex_status = codex.status(cached, local, now)?;
+            if !json && !cached && io::stderr().is_terminal() {
+                eprint!("                                             \r");
+            }
+            if json {
+                print_json(&serde_json::json!({
+                    "agy": agy_status,
+                    "codex": codex_status,
+                }))?;
+            } else {
+                print_status_block("Antigravity (agy)", "agy", &agy_status, true, now, opts);
+                print_status_block("Codex (codex)", "codex", &codex_status, false, now, opts);
+            }
+        }
+
+        Commands::Refresh {
+            all,
+            local,
+            force,
+            json,
+        } => {
+            if !json && io::stderr().is_terminal() {
+                eprint!("Refreshing quotas...\r");
+            }
+            let agy_res = agy.refresh(None, all, force, now);
+            let codex_res = codex.refresh(None, true, local, now);
+            if !json && io::stderr().is_terminal() {
+                eprint!("                    \r");
+            }
+            if json {
+                print_json(&serde_json::json!({
+                    "agy": agy_res.as_ref().ok(),
+                    "agy_error": agy_res.as_ref().err(),
+                    "codex": codex_res.as_ref().ok(),
+                    "codex_error": codex_res.as_ref().err(),
+                }))?;
+                return Ok(());
+            }
+            match agy_res {
+                Ok(s) => {
+                    if !s.refreshed_emails.is_empty() {
+                        println!("Antigravity refreshed: {}", s.refreshed_emails.join(", "));
+                    }
+                    for w in s.warnings {
+                        eprintln!("Warning (agy): {w}");
+                    }
+                }
+                Err(e) => eprintln!("Note (agy): {e}"),
+            }
+            match codex_res {
+                Ok(s) => {
+                    if !s.refreshed_emails.is_empty() {
+                        println!("Codex refreshed: {}", s.refreshed_emails.join(", "));
+                    }
+                    for w in s.warnings {
+                        eprintln!("Warning (codex): {w}");
+                    }
+                }
+                Err(e) => eprintln!("Note (codex): {e}"),
+            }
+        }
+
+        Commands::Agy { command } => handle_agy(command, &agy, now, opts)?,
+        Commands::Codex { command } => handle_codex(command, &codex, now, opts)?,
+        Commands::Completion { .. } | Commands::Capture { .. } => unreachable!(),
+    }
+
+    Ok(())
+}
+
+fn handle_agy(
+    command: AgyCommands,
+    app: &App<'_, agent_auth::secret::PlatformSecretStore, PlatformDesktopControl, AgyPtyProber>,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> Result<(), String> {
+    match command {
+        AgyCommands::List {
             active,
             refresh,
             refresh_all,
@@ -157,7 +490,6 @@ fn run() -> Result<(), String> {
             if !json && mode != ListRefreshMode::Cached && io::stderr().is_terminal() {
                 eprint!("                             \r");
             }
-
             if json {
                 if active {
                     let filtered: Vec<&AccountRecord> = state
@@ -176,11 +508,9 @@ fn run() -> Result<(), String> {
                 }
                 return Ok(());
             }
-
             for w in &state.warnings {
                 eprintln!("Warning: {w}");
             }
-
             if active {
                 if let Some((idx, acc)) = state
                     .accounts
@@ -190,17 +520,22 @@ fn run() -> Result<(), String> {
                 {
                     print!("{}", render_account_card(idx + 1, acc, true, now, opts));
                 } else if let Some(email) = state.unsaved_active_email {
-                    println!("Active session ({email}) is not saved yet. Run 'agy-auth save' to add it.");
+                    println!("Active session ({email}) is not saved yet. Run 'agent-auth agy save'.");
                 } else {
                     println!("No active Antigravity session found.");
                 }
             } else {
                 print!(
                     "{}",
-                    render_account_list(
-                        &state.accounts,
-                        state.active_id.as_deref(),
-                        state.unsaved_active_email.as_deref(),
+                    render_provider_list(
+                        &ProviderListView {
+                            provider_title: "Antigravity (agy)",
+                            provider_cmd: "agy",
+                            accounts: &state.accounts,
+                            active_id: state.active_id.as_deref(),
+                            unsaved_active_email: state.unsaved_active_email.as_deref(),
+                            show_tip: true,
+                        },
                         now,
                         opts,
                     )
@@ -208,197 +543,100 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Save {
+        AgyCommands::Save {
             alias,
             no_refresh,
             json,
         } => {
             if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("Saving account and fetching quota...\r");
+                eprint!("Saving Antigravity account and fetching quota...\r");
             }
             let res = app.save_current(alias.as_deref(), !no_refresh, now)?;
             if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("                                    \r");
+                eprint!("                                                \r");
             }
             if json {
                 print_json(&res)?;
             } else {
                 let verb = if res.updated_existing { "Updated" } else { "Saved" };
-                let alias_part = res
+                let al = res
                     .account
                     .alias
                     .as_deref()
                     .map(|a| format!(" (alias: {a})"))
                     .unwrap_or_default();
-                println!(
-                    "{verb} row {:02}: {}{alias_part}",
-                    res.row_number, res.account.email
-                );
+                println!("{verb} agy row {:02}: {}{al}", res.row_number, res.account.email);
                 if let Some(w) = res.quota_warning {
                     eprintln!("Note: could not fetch quota ({w})");
                 }
             }
         }
 
-        Commands::Login {
+        AgyCommands::Login {
             alias,
             restart,
             no_refresh,
         } => {
             let prep = app.prepare_login(alias.as_deref(), now)?;
             if let Some(em) = &prep.auto_saved_email {
-                println!("Auto-saved current active account ({em}) before login.");
+                println!("Auto-saved current active Antigravity account ({em}) before login.");
             }
             if prep.desktop_running {
                 eprintln!(
-                    "Note: Antigravity Desktop is running; it may refresh the previous account in the background unless closed (pass --restart to apply the new account after login)."
+                    "Note: Antigravity Desktop is running; it may refresh the previous account in the background unless closed (pass --restart to apply after login)."
                 );
             }
             println!(
                 "Opening 'agy' for sign-in. Complete login in your browser, then exit agy (/exit or Ctrl+D) to save."
             );
-            // Keep Ctrl+C guard across BOTH `agy` execution and `finish_login` rollback/save
-            let _ctrl_c_guard = CtrlCGuard::new();
-            run_interactive_agy()?;
-
+            let _ctrl_c = CtrlCGuard::new();
+            run_interactive_cmd("agy", &[], "Antigravity CLI")?;
             if !no_refresh && io::stderr().is_terminal() {
                 eprint!("Finalizing login and fetching quota...\r");
             }
             let outcome = app.finish_login(prep, alias.as_deref(), restart, !no_refresh, Utc::now())?;
-            drop(_ctrl_c_guard);
+            drop(_ctrl_c);
             if !no_refresh && io::stderr().is_terminal() {
                 eprint!("                                      \r");
             }
-
-            match outcome {
-                LoginOutcome::Added {
-                    account,
-                    row_number,
-                    updated_existing,
-                    notes,
-                    ..
-                } => {
-                    let verb = if updated_existing { "Updated" } else { "Added" };
-                    let alias_part = account
-                        .alias
-                        .as_deref()
-                        .map(|a| format!(" (alias: {a})"))
-                        .unwrap_or_default();
-                    println!("{verb} row {:02}: {}{alias_part}", row_number, account.email);
-                    for n in notes {
-                        println!("{n}");
-                    }
-                }
-                LoginOutcome::RestoredPrevious { email } => {
-                    let who = email.as_deref().unwrap_or("previous account");
-                    println!("Login cancelled. Restored previous active session ({who}).");
-                }
-                LoginOutcome::CancelledNoPrevious => {
-                    println!("Login cancelled. No active session was modified.");
-                }
-                LoginOutcome::UnchangedAccount { email } => {
-                    eprintln!(
-                        "Warning: Active session still belongs to '{email}' with the same refresh token (no new account added; existing alias preserved)."
-                    );
-                }
-            }
+            print_login_outcome("agy", outcome);
         }
 
-        Commands::Switch {
+        AgyCommands::Switch {
             query,
             restart,
             refresh,
             json,
         } => {
-            let selected_query = match query {
+            let selected = match query {
                 Some(q) => q,
                 None => {
-                    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-                        return Err(
-                            "Missing account selector in non-interactive mode. Usage: agy-auth switch <query>".into(),
-                        );
-                    }
                     let state = app.list_state(ListRefreshMode::Cached, false, now)?;
-                    if state.accounts.is_empty() {
-                        return Err(
-                            "No saved accounts. Run 'agy-auth save' or 'agy-auth login' first.".into(),
-                        );
-                    }
-                    let items: Vec<String> = state
-                        .accounts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| {
-                            let is_active = state.active_id.as_deref() == Some(a.id.as_str());
-                            render_picker_item(i + 1, a, is_active)
-                        })
-                        .collect();
-                    let default_idx = state
-                        .active_id
-                        .as_deref()
-                        .and_then(|aid| state.accounts.iter().position(|a| a.id == aid))
-                        .unwrap_or(0);
-                    let chosen = Select::new()
-                        .with_prompt("Select Antigravity account")
-                        .items(&items)
-                        .default(default_idx)
-                        .interact_opt()
-                        .map_err(|e| format!("Interactive selection failed: {e}"))?;
-                    match chosen {
-                        Some(idx) => (idx + 1).to_string(),
+                    match pick_single_account(
+                        "Select Antigravity account",
+                        &state.accounts,
+                        state.active_id.as_deref(),
+                        "agent-auth agy switch <query>",
+                    )? {
+                        Some(q) => q,
                         None => return Ok(()),
                     }
                 }
             };
-
-            let res = app.switch_to(&selected_query, restart, refresh, now)?;
-            if json {
-                print_json(&res)?;
-            } else {
-                let alias_part = res
-                    .account
-                    .alias
-                    .as_deref()
-                    .map(|a| format!(" ({a})"))
-                    .unwrap_or_default();
-                if res.already_active {
-                    println!("Already active: row {:02} {}{alias_part}", res.row_number, res.account.email);
-                } else {
-                    println!("Switched to row {:02}: {}{alias_part}", res.row_number, res.account.email);
-                }
-                for n in res.notes {
-                    println!("{n}");
-                }
-            }
+            let res = app.switch_to(&selected, restart, refresh, now)?;
+            print_switch_result("agy", &res, json)?;
         }
 
-        Commands::Next {
+        AgyCommands::Next {
             restart,
             refresh,
             json,
         } => {
             let res = app.switch_next(restart, refresh, now)?;
-            if json {
-                print_json(&res)?;
-            } else {
-                let alias_part = res
-                    .account
-                    .alias
-                    .as_deref()
-                    .map(|a| format!(" ({a})"))
-                    .unwrap_or_default();
-                if res.already_active {
-                    println!("Only 1 saved account — staying on row {:02} {}{alias_part}", res.row_number, res.account.email);
-                } else {
-                    println!("Switched to row {:02}: {}{alias_part}", res.row_number, res.account.email);
-                }
-                for n in res.notes {
-                    println!("{n}");
-                }
-            }
+            print_switch_result("agy", &res, json)?;
         }
 
-        Commands::Refresh {
+        AgyCommands::Refresh {
             query,
             all,
             force,
@@ -416,7 +654,7 @@ fn run() -> Result<(), String> {
             } else {
                 if !summary.refreshed_emails.is_empty() {
                     println!(
-                        "Refreshed quota for {} account(s): {}",
+                        "Refreshed Antigravity quota for {} account(s): {}",
                         summary.refreshed_emails.len(),
                         summary.refreshed_emails.join(", ")
                     );
@@ -427,140 +665,521 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Remove { queries, all, yes } => {
+        AgyCommands::Remove { queries, all, yes } => {
             let target_queries = if all {
-                if !yes {
-                    if !io::stdin().is_terminal() {
-                        return Err("Refusing 'remove --all' without --yes in non-interactive mode.".into());
-                    }
-                    let confirmed = Confirm::new()
-                        .with_prompt("Remove ALL saved accounts from agy-auth?")
-                        .default(false)
-                        .interact()
-                        .map_err(|e| format!("Confirmation failed: {e}"))?;
-                    if !confirmed {
-                        println!("Cancelled.");
-                        return Ok(());
-                    }
+                if !confirm_remove_all("Antigravity", yes)? {
+                    println!("Cancelled.");
+                    return Ok(());
                 }
                 Vec::new()
             } else if queries.is_empty() {
-                if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-                    return Err(
-                        "Missing account selector in non-interactive mode. Usage: agy-auth remove <query>...".into(),
-                    );
-                }
                 let state = app.list_state(ListRefreshMode::Cached, false, now)?;
-                if state.accounts.is_empty() {
-                    return Err("No saved accounts to remove.".into());
+                match pick_multiple_accounts(
+                    "Select Antigravity account(s) to remove (Space to toggle, Enter to confirm)",
+                    &state.accounts,
+                    state.active_id.as_deref(),
+                    "agent-auth agy remove <query>...",
+                )? {
+                    Some(v) if !v.is_empty() => v,
+                    _ => {
+                        println!("No accounts selected.");
+                        return Ok(());
+                    }
                 }
-                let items: Vec<String> = state
-                    .accounts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        let is_active = state.active_id.as_deref() == Some(a.id.as_str());
-                        render_picker_item(i + 1, a, is_active)
-                    })
-                    .collect();
-                let chosen = MultiSelect::new()
-                    .with_prompt("Select account(s) to remove (Space to toggle, Enter to confirm)")
-                    .items(&items)
-                    .interact_opt()
-                    .map_err(|e| format!("Interactive selection failed: {e}"))?;
-                let Some(idxs) = chosen else {
-                    return Ok(());
-                };
-                if idxs.is_empty() {
-                    println!("No accounts selected.");
-                    return Ok(());
-                }
-                idxs.into_iter().map(|i| (i + 1).to_string()).collect()
             } else {
                 queries
             };
-
             let res = app.remove(&target_queries, all)?;
             println!(
-                "Removed {} account(s) from agy-auth: {}",
+                "Removed {} Antigravity account(s): {}",
                 res.removed_emails.len(),
                 res.removed_emails.join(", ")
             );
             if res.removed_was_active {
-                println!(
-                    "Note: Your currently active Antigravity session was left intact (only removed from agy-auth)."
-                );
+                println!("Note: Active Antigravity session was left intact (only removed from agent-auth).");
             }
         }
 
-        Commands::Alias { action } => match action {
+        AgyCommands::Alias { action } => match action {
             AliasAction::Set { query, alias } => {
                 let acc = app.set_alias(&query, &alias)?;
-                println!(
-                    "Set alias '{}' for {}",
-                    acc.alias.as_deref().unwrap_or(""),
-                    acc.email
-                );
+                println!("Set agy alias '{}' for {}", acc.alias.as_deref().unwrap_or(""), acc.email);
             }
             AliasAction::Clear { query } => {
                 let acc = app.clear_alias(&query)?;
-                println!("Cleared alias for {}", acc.email);
+                println!("Cleared agy alias for {}", acc.email);
             }
         },
 
-        Commands::Status { cached, json } => {
+        AgyCommands::Status { cached, json } => {
             if !json && !cached && io::stderr().is_terminal() {
-                eprint!("Checking active Antigravity status...\r");
+                eprint!("Checking Antigravity status...\r");
             }
             let report = app.status(cached, now)?;
             if !json && !cached && io::stderr().is_terminal() {
-                eprint!("                                     \r");
+                eprint!("                              \r");
             }
             if json {
                 print_json(&report)?;
             } else {
-                for w in &report.warnings {
+                print_status_block("Antigravity (agy)", "agy", &report, true, now, opts);
+            }
+        }
+
+        AgyCommands::Import { path, alias, json } => {
+            let report = app.import_path(&path, alias.as_deref(), now)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Antigravity import complete: {} imported, {} updated, {} skipped.",
+                    report.imported.len(),
+                    report.updated.len(),
+                    report.skipped.len()
+                );
+                for s in report.skipped {
+                    eprintln!("Skipped: {s}");
+                }
+                for w in report.warnings {
                     eprintln!("Warning: {w}");
                 }
-                match (&report.active_account, &report.active_email) {
-                    (Some(acc), _) => {
-                        let row = report.active_row_number.unwrap_or(1);
-                        print!("{}", render_account_card(row, acc, true, now, opts));
-                    }
-                    (None, Some(email)) => {
-                        let temp_acc = AccountRecord {
-                            id: email.clone(),
-                            email: email.clone(),
-                            alias: None,
-                            auth_method: None,
-                            plan_tier: report.unsaved_plan_tier.clone(),
-                            account_name: None,
-                            quota: report.unsaved_quota.clone(),
-                            saved_at: now,
-                            last_used_at: Some(now),
-                        };
-                        println!("Active session is not saved in agy-auth yet (run 'agy-auth save').");
-                        print!("{}", render_account_card(0, &temp_acc, true, now, opts));
-                    }
-                    (None, None) => {
-                        println!("No active Antigravity session found.");
-                    }
-                }
-                let desktop_state = if report.desktop_running { "running" } else { "not running" };
-                let tok = report
-                    .token_status
-                    .map(|s| format!("{s:?}").to_lowercase())
-                    .unwrap_or_else(|| "none".into());
+            }
+        }
+
+        AgyCommands::Export { dir, json } => {
+            let out_dir = dir.unwrap_or_else(|| PathBuf::from("agent-auth-export").join("agy"));
+            let report = app.export_to_dir(&out_dir)?;
+            if json {
+                print_json(&report)?;
+            } else {
                 println!(
-                    "Saved accounts: {} · Token: {} · Desktop: {}",
-                    report.total_saved, tok, desktop_state
+                    "Exported {} Antigravity account(s) to {}",
+                    report.count,
+                    report.dir.display()
+                );
+                eprintln!(
+                    "Security note: exported files contain plaintext OAuth tokens (mode 0600 on Unix). Store securely or delete after backup."
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_codex(
+    command: CodexCommands,
+    app: &CodexApp<'_, agent_auth::secret::PlatformSecretStore, UreqCodexApi>,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> Result<(), String> {
+    match command {
+        CodexCommands::List {
+            active,
+            refresh,
+            refresh_all,
+            cached,
+            local,
+            json,
+        } => {
+            let mode = if cached {
+                CodexRefreshMode::Cached
+            } else if local {
+                CodexRefreshMode::Local
+            } else if refresh || refresh_all {
+                CodexRefreshMode::ForceAll
+            } else {
+                CodexRefreshMode::AutoStale60s
+            };
+            if !json && !cached && !local && io::stderr().is_terminal() {
+                eprint!("Checking Codex quota...\r");
+            }
+            let state = app.list_state(mode, now)?;
+            if !json && !cached && !local && io::stderr().is_terminal() {
+                eprint!("                       \r");
+            }
+            if json {
+                if active {
+                    let filtered: Vec<&AccountRecord> = state
+                        .accounts
+                        .iter()
+                        .filter(|a| state.active_id.as_deref() == Some(a.id.as_str()))
+                        .collect();
+                    print_json(&serde_json::json!({
+                        "active_id": state.active_id,
+                        "unsaved_active_email": state.unsaved_active_email,
+                        "accounts": filtered,
+                        "warnings": state.warnings,
+                    }))?;
+                } else {
+                    print_json(&state)?;
+                }
+                return Ok(());
+            }
+            for w in &state.warnings {
+                eprintln!("Warning: {w}");
+            }
+            if active {
+                if let Some((idx, acc)) = state
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| state.active_id.as_deref() == Some(a.id.as_str()))
+                {
+                    print!("{}", render_account_card(idx + 1, acc, true, now, opts));
+                } else if let Some(email) = state.unsaved_active_email {
+                    println!("Active Codex session ({email}) is not saved yet. Run 'agent-auth codex save'.");
+                } else {
+                    println!("No active Codex session found.");
+                }
+            } else {
+                print!(
+                    "{}",
+                    render_provider_list(
+                        &ProviderListView {
+                            provider_title: "Codex (codex)",
+                            provider_cmd: "codex",
+                            accounts: &state.accounts,
+                            active_id: state.active_id.as_deref(),
+                            unsaved_active_email: state.unsaved_active_email.as_deref(),
+                            show_tip: true,
+                        },
+                        now,
+                        opts,
+                    )
                 );
             }
         }
 
-        Commands::Completion { .. } | Commands::Capture { .. } => unreachable!(),
-    }
+        CodexCommands::Save {
+            alias,
+            no_refresh,
+            json,
+        } => {
+            if !json && !no_refresh && io::stderr().is_terminal() {
+                eprint!("Saving Codex account and fetching quota...\r");
+            }
+            let res = app.save_current(alias.as_deref(), !no_refresh, now)?;
+            if !json && !no_refresh && io::stderr().is_terminal() {
+                eprint!("                                          \r");
+            }
+            if json {
+                print_json(&res)?;
+            } else {
+                let verb = if res.updated_existing { "Updated" } else { "Saved" };
+                let al = res
+                    .account
+                    .alias
+                    .as_deref()
+                    .map(|a| format!(" (alias: {a})"))
+                    .unwrap_or_default();
+                println!("{verb} codex row {:02}: {}{al}", res.row_number, res.account.email);
+                if let Some(w) = res.quota_warning {
+                    eprintln!("Note: could not fetch quota ({w})");
+                }
+            }
+        }
 
+        CodexCommands::Login {
+            alias,
+            device_auth,
+            no_refresh,
+        } => {
+            let prep = app.prepare_login(alias.as_deref(), now)?;
+            if let Some(em) = &prep.auto_saved_email {
+                println!("Auto-saved current active Codex account ({em}) before login.");
+            }
+            let args: &[&str] = if device_auth {
+                &["login", "--device-auth"]
+            } else {
+                &["login"]
+            };
+            let _ctrl_c = CtrlCGuard::new();
+            run_interactive_cmd("codex", args, "Codex CLI")?;
+            if !no_refresh && io::stderr().is_terminal() {
+                eprint!("Finalizing Codex login and fetching quota...\r");
+            }
+            let outcome = app.finish_login(prep, alias.as_deref(), !no_refresh, Utc::now())?;
+            drop(_ctrl_c);
+            if !no_refresh && io::stderr().is_terminal() {
+                eprint!("                                            \r");
+            }
+            print_login_outcome("codex", outcome);
+        }
+
+        CodexCommands::Switch {
+            query,
+            refresh,
+            json,
+        } => {
+            let selected = match query {
+                Some(q) => q,
+                None => {
+                    let state = app.list_state(CodexRefreshMode::Cached, now)?;
+                    match pick_single_account(
+                        "Select Codex account",
+                        &state.accounts,
+                        state.active_id.as_deref(),
+                        "agent-auth codex switch <query>",
+                    )? {
+                        Some(q) => q,
+                        None => return Ok(()),
+                    }
+                }
+            };
+            let res = app.switch_to(&selected, refresh, now)?;
+            print_switch_result("codex", &res, json)?;
+        }
+
+        CodexCommands::Next { refresh, json } => {
+            let res = app.switch_next(refresh, now)?;
+            print_switch_result("codex", &res, json)?;
+        }
+
+        CodexCommands::Refresh {
+            query,
+            all,
+            local,
+            json,
+        } => {
+            if !json && io::stderr().is_terminal() {
+                eprint!("Refreshing Codex quota...\r");
+            }
+            let summary = app.refresh(query.as_deref(), all, local, now)?;
+            if !json && io::stderr().is_terminal() {
+                eprint!("                         \r");
+            }
+            if json {
+                print_json(&summary)?;
+            } else {
+                if !summary.refreshed_emails.is_empty() {
+                    println!(
+                        "Refreshed Codex quota for {} account(s): {}",
+                        summary.refreshed_emails.len(),
+                        summary.refreshed_emails.join(", ")
+                    );
+                }
+                for w in summary.warnings {
+                    eprintln!("Warning: {w}");
+                }
+            }
+        }
+
+        CodexCommands::Remove { queries, all, yes } => {
+            let target_queries = if all {
+                if !confirm_remove_all("Codex", yes)? {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+                Vec::new()
+            } else if queries.is_empty() {
+                let state = app.list_state(CodexRefreshMode::Cached, now)?;
+                match pick_multiple_accounts(
+                    "Select Codex account(s) to remove (Space to toggle, Enter to confirm)",
+                    &state.accounts,
+                    state.active_id.as_deref(),
+                    "agent-auth codex remove <query>...",
+                )? {
+                    Some(v) if !v.is_empty() => v,
+                    _ => {
+                        println!("No accounts selected.");
+                        return Ok(());
+                    }
+                }
+            } else {
+                queries
+            };
+            let res = app.remove(&target_queries, all)?;
+            println!(
+                "Removed {} Codex account(s): {}",
+                res.removed_emails.len(),
+                res.removed_emails.join(", ")
+            );
+            if res.removed_was_active {
+                println!("Note: Active ~/.codex/auth.json was left intact (only removed from agent-auth).");
+            }
+        }
+
+        CodexCommands::Alias { action } => match action {
+            AliasAction::Set { query, alias } => {
+                let acc = app.set_alias(&query, &alias)?;
+                println!("Set codex alias '{}' for {}", acc.alias.as_deref().unwrap_or(""), acc.email);
+            }
+            AliasAction::Clear { query } => {
+                let acc = app.clear_alias(&query)?;
+                println!("Cleared codex alias for {}", acc.email);
+            }
+        },
+
+        CodexCommands::Status {
+            cached,
+            local,
+            json,
+        } => {
+            if !json && !cached && !local && io::stderr().is_terminal() {
+                eprint!("Checking Codex status...\r");
+            }
+            let report = app.status(cached, local, now)?;
+            if !json && !cached && !local && io::stderr().is_terminal() {
+                eprint!("                        \r");
+            }
+            if json {
+                print_json(&report)?;
+            } else {
+                print_status_block("Codex (codex)", "codex", &report, false, now, opts);
+            }
+        }
+
+        CodexCommands::Import {
+            path,
+            alias,
+            no_refresh,
+            json,
+        } => {
+            if !json && !no_refresh && io::stderr().is_terminal() {
+                eprint!("Importing Codex account(s)...\r");
+            }
+            let report = app.import_path(path.as_deref(), alias.as_deref(), !no_refresh, now)?;
+            if !json && !no_refresh && io::stderr().is_terminal() {
+                eprint!("                             \r");
+            }
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Codex import complete: {} imported, {} updated, {} skipped.",
+                    report.imported.len(),
+                    report.updated.len(),
+                    report.skipped.len()
+                );
+                for s in report.skipped {
+                    eprintln!("Skipped: {s}");
+                }
+                for w in report.warnings {
+                    eprintln!("Warning: {w}");
+                }
+            }
+        }
+
+        CodexCommands::Export { dir, json } => {
+            let out_dir = dir.unwrap_or_else(|| PathBuf::from("agent-auth-export").join("codex"));
+            let report = app.export_to_dir(&out_dir)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Exported {} Codex account(s) to {}",
+                    report.count,
+                    report.dir.display()
+                );
+                eprintln!(
+                    "Security note: exported *.auth.json files contain plaintext OAuth tokens (mode 0600 on Unix). Store securely or delete after backup."
+                );
+            }
+        }
+
+        CodexCommands::Reset {
+            query,
+            credit,
+            json,
+        } => {
+            if !json && io::stderr().is_terminal() {
+                eprint!("Redeeming Codex reset credit...\r");
+            }
+            let res = app.reset_credit(&query, credit.as_deref(), now)?;
+            if !json && io::stderr().is_terminal() {
+                eprint!("                               \r");
+            }
+            if json {
+                print_json(&res)?;
+            } else {
+                let status_text = match res.outcome {
+                    agent_auth::codex::ConsumeOutcome::AlreadyRedeemed => "already redeemed",
+                    _ => "reset credit redeemed",
+                };
+                let rem = res.remaining_credits.unwrap_or(0);
+                let next_exp = res
+                    .next_expires_at
+                    .map(|dt| {
+                        let local: DateTime<Local> = dt.with_timezone(&Local);
+                        format!(" · next expires {}", local.format("%b %d"))
+                    })
+                    .unwrap_or_default();
+                let rem_text = if rem == 0 {
+                    "none left".to_owned()
+                } else {
+                    format!("{rem} left{next_exp}")
+                };
+                println!("{} ({status_text}) · {rem_text}", res.account.email);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_login_outcome(provider: &str, outcome: LoginOutcome) {
+    match outcome {
+        LoginOutcome::Added {
+            account,
+            row_number,
+            updated_existing,
+            notes,
+            ..
+        } => {
+            let verb = if updated_existing { "Updated" } else { "Added" };
+            let al = account
+                .alias
+                .as_deref()
+                .map(|a| format!(" (alias: {a})"))
+                .unwrap_or_default();
+            println!("{verb} {provider} row {:02}: {}{al}", row_number, account.email);
+            for n in notes {
+                println!("{n}");
+            }
+        }
+        LoginOutcome::RestoredPrevious { email } => {
+            let who = email.as_deref().unwrap_or("previous account");
+            println!("Login cancelled. Restored previous active {provider} session ({who}).");
+        }
+        LoginOutcome::CancelledNoPrevious => {
+            println!("Login cancelled. No active {provider} session was modified.");
+        }
+        LoginOutcome::UnchangedAccount { email } => {
+            eprintln!(
+                "Warning: Active {provider} session still belongs to '{email}' with the same refresh token (no new account added; existing alias preserved)."
+            );
+        }
+    }
+}
+
+fn print_switch_result(
+    provider: &str,
+    res: &agent_auth::app::SwitchResult,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        print_json(res)?;
+    } else {
+        let al = res
+            .account
+            .alias
+            .as_deref()
+            .map(|a| format!(" ({a})"))
+            .unwrap_or_default();
+        if res.already_active {
+            println!(
+                "Already active ({provider}): row {:02} {}{al}",
+                res.row_number, res.account.email
+            );
+        } else {
+            println!(
+                "Switched {provider} to row {:02}: {}{al}",
+                res.row_number, res.account.email
+            );
+        }
+        for n in &res.notes {
+            println!("{n}");
+        }
+    }
     Ok(())
 }
 

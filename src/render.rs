@@ -114,10 +114,14 @@ fn format_age(fetched_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 fn format_bucket_inline(label: &str, bucket: &QuotaBucket, now: DateTime<Utc>, opts: RenderOptions) -> String {
+    let prefix = if label.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", paint(label, DIM, opts))
+    };
     if bucket.disabled {
-        let lbl = paint(label, DIM, opts);
         let status = paint("disabled", RED, opts);
-        return format!("{lbl} {status}");
+        return format!("{prefix}{status}");
     }
     let reset_raw = format_reset(bucket, now);
     let reset_colored = if reset_raw == "(reset elapsed)" {
@@ -132,26 +136,23 @@ fn format_bucket_inline(label: &str, bucket: &QuotaBucket, now: DateTime<Utc>, o
         let bar = render_progress_bar(clamped, 10);
         let color = pct_color(clamped);
         let bar_pct = paint(&format!("{bar} {pct:>3}%"), color, opts);
-        let lbl = paint(label, DIM, opts);
         let reset_padded = format!("{reset_raw:<18}");
         let reset_styled = if reset_raw == "(reset elapsed)" {
             paint(&reset_padded, CYAN, opts)
         } else {
             paint(&reset_padded, DIM, opts)
         };
-        format!("{lbl} {bar_pct}  {reset_styled}")
+        format!("{prefix}{bar_pct}  {reset_styled}")
     } else if let Some(amt) = bucket.remaining_amount {
-        let lbl = paint(label, DIM, opts);
         let val = paint(&format!("{amt:.0} left"), GREEN, opts);
-        format!("{lbl} {val}  {reset_colored}")
+        format!("{prefix}{val}  {reset_colored}")
     } else {
-        let lbl = paint(label, DIM, opts);
-        format!("{lbl} {}  {reset_colored}", paint("n/a", DIM, opts))
+        format!("{prefix}{}  {reset_colored}", paint("n/a", DIM, opts))
     }
 }
 
-fn short_plan(plan: Option<&str>) -> String {
-    match plan {
+fn short_plan(acc: &AccountRecord) -> String {
+    let base = match acc.plan_tier.as_deref() {
         Some(p) => {
             let trimmed = p.trim();
             if let Some(rest) = trimmed.strip_prefix("Google AI ") {
@@ -161,19 +162,30 @@ fn short_plan(plan: Option<&str>) -> String {
             }
         }
         None => "-".into(),
+    };
+    if let Some(ws) = acc.account_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        format!("{base} ({ws})")
+    } else {
+        base
     }
 }
 
 fn compact_pct(acc: &AccountRecord, key: &str) -> String {
-    match acc
-        .quota
-        .as_ref()
-        .and_then(|q| q.buckets.get(key))
-        .and_then(|b| b.remaining_fraction)
-    {
-        Some(f) => format!("{:>3}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32),
+    match acc.quota.as_ref().and_then(|q| q.buckets.get(key)) {
+        Some(b) if b.disabled => " dis".into(),
+        Some(b) => match b.remaining_fraction {
+            Some(f) => format!("{:>3}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32),
+            None => "  - ".into(),
+        },
         None => "  - ".into(),
     }
+}
+
+pub fn render_section_header(title: &str, count: usize, opts: RenderOptions) -> String {
+    let label = format!("━━ {title} ({count} saved) ");
+    let pad = 74usize.saturating_sub(label.chars().count());
+    let line = format!("{label}{}", "━".repeat(pad));
+    format!("{}\n", paint(&line, BOLD_CYAN, opts))
 }
 
 pub fn render_account_card(
@@ -209,12 +221,17 @@ pub fn render_account_card(
     } else {
         email_padded
     };
-    let tier_raw = acc
+    let tier_base = acc
         .plan_tier
         .as_deref()
         .or(acc.auth_method.as_deref())
         .unwrap_or("-");
-    let tier_styled = paint(tier_raw, MAGENTA, opts);
+    let tier_full = if let Some(ws) = acc.account_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        format!("{tier_base} ({ws})")
+    } else {
+        tier_base.to_owned()
+    };
+    let tier_styled = paint(&tier_full, MAGENTA, opts);
     let active_badge = if is_active {
         format!("  {}", paint("[active]", BOLD_GREEN, opts))
     } else {
@@ -291,6 +308,43 @@ pub fn render_account_card(
                 let _ = writeln!(out, "      {grp} {left}  {right}");
             }
 
+            // Group 3: Codex (5h + Weekly)
+            let c5 = snapshot.buckets.get("codex-5h");
+            let cw = snapshot.buckets.get("codex-weekly");
+            if c5.is_some() || cw.is_some() {
+                rendered_keys.push("codex-5h");
+                rendered_keys.push("codex-weekly");
+                let left = c5
+                    .map(|b| {
+                        if format_reset(b, now) == "(reset elapsed)" {
+                            has_elapsed = true;
+                        }
+                        format_bucket_inline("5h", b, now, opts)
+                    })
+                    .unwrap_or_default();
+                let right = cw
+                    .map(|b| {
+                        if format_reset(b, now) == "(reset elapsed)" {
+                            has_elapsed = true;
+                        }
+                        format_bucket_inline("Weekly", b, now, opts)
+                    })
+                    .unwrap_or_default();
+                let grp = paint(&format!("{:<9}", "Codex"), BOLD, opts);
+                let _ = writeln!(out, "      {grp} {left}  {right}");
+            }
+
+            // Optional Codex Code Review bucket
+            if let Some(cr) = snapshot.buckets.get("codex-review") {
+                rendered_keys.push("codex-review");
+                if format_reset(cr, now) == "(reset elapsed)" {
+                    has_elapsed = true;
+                }
+                let grp = paint(&format!("{:<9}", "Review"), BOLD, opts);
+                let line = format_bucket_inline("Weekly", cr, now, opts);
+                let _ = writeln!(out, "      {grp} {line}");
+            }
+
             // Any extra / future buckets
             for (key, bucket) in &snapshot.buckets {
                 if rendered_keys.contains(&key.as_str()) {
@@ -301,18 +355,96 @@ pub fn render_account_card(
                 }
                 let grp = paint(&format!("{key:<18}"), BOLD, opts);
                 let line = format_bucket_inline("", bucket, now, opts);
-                let _ = writeln!(out, "      {grp} {}", line.trim_start());
+                let _ = writeln!(out, "      {grp} {line}");
+            }
+
+            // Codex reset credits summary if available
+            if let Some(rc) = &snapshot.reset_credits {
+                let avail_cards: Vec<&crate::store::ResetCreditCard> = rc
+                    .cards
+                    .iter()
+                    .filter(|c| c.status.eq_ignore_ascii_case("available"))
+                    .collect();
+                let count = rc
+                    .available_count
+                    .unwrap_or(avail_cards.len() as i64);
+                if count > 0 {
+                    let next_exp = avail_cards
+                        .iter()
+                        .filter_map(|c| c.expires_at)
+                        .min()
+                        .map(|dt| {
+                            let local: DateTime<Local> = dt.with_timezone(&Local);
+                            format!(" (next expires {})", local.format("%b %d"))
+                        })
+                        .unwrap_or_default();
+                    let plural = if count == 1 { "credit" } else { "credits" };
+                    let lbl = paint(&format!("{:<9}", "Reset"), BOLD, opts);
+                    let val = paint(&format!("{count} {plural} available{next_exp}"), CYAN, opts);
+                    let _ = writeln!(out, "      {lbl} {val}");
+                }
             }
 
             let age = format_age(snapshot.fetched_at, now);
             let mut footer = format!("Updated  {age}");
             if has_elapsed {
-                footer.push_str(" · reset elapsed (run 'agy-auth refresh')");
+                footer.push_str(" · reset elapsed (run 'agent-auth refresh')");
             }
             let _ = writeln!(out, "      {}", paint(&footer, DIM, opts));
         }
     }
 
+    out
+}
+
+pub struct ProviderListView<'a> {
+    pub provider_title: &'a str,
+    pub provider_cmd: &'a str,
+    pub accounts: &'a [AccountRecord],
+    pub active_id: Option<&'a str>,
+    pub unsaved_active_email: Option<&'a str>,
+    pub show_tip: bool,
+}
+
+pub fn render_provider_list(
+    view: &ProviderListView<'_>,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&render_section_header(view.provider_title, view.accounts.len(), opts));
+    out.push('\n');
+
+    if let Some(email) = view.unsaved_active_email {
+        let banner = format!(
+            "  Active session ({email}) is not saved yet. Run 'agent-auth {} save' to add it.",
+            view.provider_cmd
+        );
+        let _ = writeln!(out, "{}\n", paint(&banner, YELLOW, opts));
+    }
+
+    if view.accounts.is_empty() {
+        let _ = writeln!(
+            out,
+            "  No saved accounts yet. Run 'agent-auth {} save' or 'agent-auth {} login'.\n",
+            view.provider_cmd, view.provider_cmd
+        );
+        return out;
+    }
+
+    for (i, acc) in view.accounts.iter().enumerate() {
+        let is_active = view.active_id == Some(acc.id.as_str());
+        out.push_str(&render_account_card(i + 1, acc, is_active, now, opts));
+        out.push('\n');
+    }
+
+    if view.show_tip {
+        let tip = format!(
+            "Tip: 'agent-auth {} switch' to pick interactively · 'agent-auth {} next' to rotate",
+            view.provider_cmd, view.provider_cmd
+        );
+        let _ = writeln!(out, "{}", paint(&tip, DIM, opts));
+    }
     out
 }
 
@@ -323,52 +455,55 @@ pub fn render_account_list(
     now: DateTime<Utc>,
     opts: RenderOptions,
 ) -> String {
-    let mut out = String::new();
-
-    if let Some(email) = unsaved_active_email {
-        let banner = format!(
-            "Active session ({email}) is not saved yet. Run 'agy-auth save' to add it."
-        );
-        let _ = writeln!(out, "{}\n", paint(&banner, YELLOW, opts));
-    }
-
-    if accounts.is_empty() {
-        let _ = writeln!(
-            out,
-            "No saved Antigravity accounts yet. Run 'agy-auth save' or 'agy-auth login'."
-        );
-        return out;
-    }
-
-    let header = format!(
-        "Antigravity Accounts ({} saved)",
-        accounts.len()
-    );
-    let _ = writeln!(out, "{}\n", paint(&header, BOLD, opts));
-
-    for (i, acc) in accounts.iter().enumerate() {
-        let is_active = active_id == Some(acc.id.as_str());
-        out.push_str(&render_account_card(i + 1, acc, is_active, now, opts));
-        out.push('\n');
-    }
-
-    let tip = "Tip: 'agy-auth switch' to pick interactively · 'agy-auth next' to rotate · 'agy-auth list --refresh-all' to refresh all";
-    let _ = writeln!(out, "{}", paint(tip, DIM, opts));
-    out
+    render_provider_list(
+        &ProviderListView {
+            provider_title: "Antigravity (agy)",
+            provider_cmd: "agy",
+            accounts,
+            active_id,
+            unsaved_active_email,
+            show_tip: true,
+        },
+        now,
+        opts,
+    )
 }
 
 pub fn render_picker_item(index_1based: usize, acc: &AccountRecord, is_active: bool) -> String {
     let dot = if is_active { "●" } else { " " };
     let alias = acc.alias.as_deref().unwrap_or("-");
-    let plan = short_plan(acc.plan_tier.as_deref());
-    let g5 = compact_pct(acc, "gemini-5h");
-    let gw = compact_pct(acc, "gemini-weekly");
-    let t5 = compact_pct(acc, "3p-5h");
-    let tw = compact_pct(acc, "3p-weekly");
-    format!(
-        "{index_1based:02} {dot} {alias:<10} {:<26} {plan:<6} │ Gem 5h:{g5} W:{gw} │ 3P 5h:{t5} W:{tw}",
-        acc.email
-    )
+    let plan = short_plan(acc);
+    let is_codex = acc
+        .quota
+        .as_ref()
+        .map(|q| q.buckets.contains_key("codex-5h") || q.buckets.contains_key("codex-weekly"))
+        .unwrap_or(false)
+        || acc.auth_method.as_deref() == Some("chatgpt");
+
+    if is_codex {
+        let c5 = compact_pct(acc, "codex-5h");
+        let cw = compact_pct(acc, "codex-weekly");
+        let resets = acc
+            .quota
+            .as_ref()
+            .and_then(|q| q.reset_credits.as_ref())
+            .and_then(|rc| rc.available_count)
+            .map(|n| format!(" │ Resets:{n}"))
+            .unwrap_or_default();
+        format!(
+            "{index_1based:02} {dot} {alias:<10} {:<26} {plan:<12} │ 5h:{c5} W:{cw}{resets}",
+            acc.email
+        )
+    } else {
+        let g5 = compact_pct(acc, "gemini-5h");
+        let gw = compact_pct(acc, "gemini-weekly");
+        let t5 = compact_pct(acc, "3p-5h");
+        let tw = compact_pct(acc, "3p-weekly");
+        format!(
+            "{index_1based:02} {dot} {alias:<10} {:<26} {plan:<10} │ Gem 5h:{g5} W:{gw} │ 3P 5h:{t5} W:{tw}",
+            acc.email
+        )
+    }
 }
 
 #[cfg(test)]
@@ -543,7 +678,7 @@ mod tests {
         );
         assert!(!out.contains("\x1b["), "must not contain ANSI codes when color=false");
         assert!(out.contains("unsaved@gmail.com"));
-        assert!(out.contains("agy-auth save"));
+        assert!(out.contains("agent-auth agy save"));
     }
 
     #[test]

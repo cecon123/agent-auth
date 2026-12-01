@@ -197,54 +197,81 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         indices: &[usize],
         now: DateTime<Utc>,
     ) -> (Vec<String>, Vec<String>) {
-        // Pre-load auth tokens from keyring for the target indices
-        let jobs: Vec<(usize, String, Option<(String, String)>, Option<String>)> = indices
+        struct RefreshJob {
+            idx: usize,
+            email: String,
+            creds: Option<(String, String)>,
+            pre_err: Option<String>,
+        }
+        type RefreshFetchResult = Result<(crate::codex::CodexUsageFetch, Option<String>), String>;
+
+        let jobs: Vec<RefreshJob> = indices
             .iter()
             .map(|&idx| {
                 let acc = &reg.codex[idx];
                 let raw_opt = match self.secrets.get(MANAGED_SERVICE, &codex_key(&acc.id)) {
                     Ok(v) => v,
-                    Err(e) => return (idx, acc.email.clone(), None, Some(e)),
+                    Err(e) => {
+                        return RefreshJob {
+                            idx,
+                            email: acc.email.clone(),
+                            creds: None,
+                            pre_err: Some(e),
+                        };
+                    }
                 };
                 let Some(raw) = raw_opt else {
-                    return (
+                    return RefreshJob {
                         idx,
-                        acc.email.clone(),
-                        None,
-                        Some("missing from OS keyring".into()),
-                    );
+                        email: acc.email.clone(),
+                        creds: None,
+                        pre_err: Some("missing from OS keyring".into()),
+                    };
                 };
                 let parsed = match parse_codex_auth(&raw) {
                     Ok(p) => p,
-                    Err(e) => return (idx, acc.email.clone(), None, Some(e)),
+                    Err(e) => {
+                        return RefreshJob {
+                            idx,
+                            email: acc.email.clone(),
+                            creds: None,
+                            pre_err: Some(e),
+                        };
+                    }
                 };
                 if parsed.auth_mode == "apikey" {
-                    return (idx, acc.email.clone(), None, None);
+                    return RefreshJob {
+                        idx,
+                        email: acc.email.clone(),
+                        creds: None,
+                        pre_err: None,
+                    };
                 }
                 match (parsed.access_token, parsed.chatgpt_account_id) {
-                    (Some(at), Some(aid)) => (idx, acc.email.clone(), Some((at, aid)), None),
-                    _ => (
+                    (Some(at), Some(aid)) => RefreshJob {
                         idx,
-                        acc.email.clone(),
-                        None,
-                        Some("missing ChatGPT access_token or account_id".into()),
-                    ),
+                        email: acc.email.clone(),
+                        creds: Some((at, aid)),
+                        pre_err: None,
+                    },
+                    _ => RefreshJob {
+                        idx,
+                        email: acc.email.clone(),
+                        creds: None,
+                        pre_err: Some("missing ChatGPT access_token or account_id".into()),
+                    },
                 }
             })
             .collect();
 
-        let results: Vec<(
-            usize,
-            String,
-            Result<(crate::codex::CodexUsageFetch, Option<String>), String>,
-        )> = std::thread::scope(|s| {
+        let results: Vec<(usize, String, RefreshFetchResult)> = std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for (idx, email, creds, pre_err) in jobs {
-                if let Some(err) = pre_err {
-                    handles.push((idx, email, None, Some(err)));
+            for job in jobs {
+                if let Some(err) = job.pre_err {
+                    handles.push((job.idx, job.email, None, Some(err)));
                     continue;
                 }
-                let Some((at, aid)) = creds else {
+                let Some((at, aid)) = job.creds else {
                     continue; // API-key account: skip silently
                 };
                 let api = self.api;
@@ -266,7 +293,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     let account_name = api.fetch_account_name(&at, &aid).ok().flatten();
                     Ok((fetched, account_name))
                 });
-                handles.push((idx, email, Some(h), None));
+                handles.push((job.idx, job.email, Some(h), None));
             }
 
             let mut out = Vec::new();
@@ -859,7 +886,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         }
 
         Ok(LoginOutcome::Added {
-            account: reg.codex[idx].clone(),
+            account: Box::new(reg.codex[idx].clone()),
             row_number: idx + 1,
             updated_existing,
             desktop_running: false,

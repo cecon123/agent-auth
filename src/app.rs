@@ -121,7 +121,7 @@ pub struct LoginPrep {
 #[derive(Debug, Clone)]
 pub enum LoginOutcome {
     Added {
-        account: AccountRecord,
+        account: Box<AccountRecord>,
         row_number: usize,
         updated_existing: bool,
         desktop_running: bool,
@@ -928,7 +928,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             self.handle_desktop_after_change(restart, &mut notes)?;
 
         Ok(LoginOutcome::Added {
-            account: reg.agy[idx].clone(),
+            account: Box::new(reg.agy[idx].clone()),
             row_number: idx + 1,
             updated_existing,
             desktop_running,
