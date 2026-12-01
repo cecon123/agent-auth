@@ -7,8 +7,9 @@ use agent_auth::codex_app::{CodexApp, CodexRefreshMode};
 use agent_auth::desktop::PlatformDesktopControl;
 use agent_auth::quota::{AgyPtyProber, write_capture_atomic};
 use agent_auth::render::{
-    ProviderListView, RenderOptions, pick_account_interactive, pick_accounts_multi_interactive,
-    render_account_card, render_provider_list, render_section_header,
+    ProviderListView, RenderOptions, Spinner, pick_account_interactive,
+    pick_accounts_multi_interactive, render_account_card, render_provider_list,
+    render_section_header,
 };
 use agent_auth::secret::platform_secret_store;
 use agent_auth::store::{AccountRecord, ConfigPaths};
@@ -289,13 +290,9 @@ fn run() -> Result<(), String> {
         json,
     } = cli.command
     {
-        if !json && io::stderr().is_terminal() {
-            eprint!("Checking GitHub Releases for agent-auth...\r");
-        }
+        let spinner = (!json).then(|| Spinner::start("Checking GitHub Releases for agent-auth..."));
         let outcome = run_update(check, version.as_deref(), force)?;
-        if !json && io::stderr().is_terminal() {
-            eprint!("                                          \r");
-        }
+        drop(spinner);
         if json {
             print_json(&outcome)?;
         } else if outcome.updated {
@@ -361,9 +358,8 @@ fn run() -> Result<(), String> {
                 CodexRefreshMode::AutoStale60s
             };
 
-            if !json && !cached && io::stderr().is_terminal() {
-                eprint!("Checking Antigravity & Codex quotas...\r");
-            }
+            let spinner = (!json && !cached)
+                .then(|| Spinner::start("Checking Antigravity & Codex quotas..."));
             let (agy_state_res, codex_state_res) = std::thread::scope(|s| {
                 let h_agy = s.spawn(|| agy.list_state(agy_mode, force, now));
                 let h_codex = s.spawn(|| codex.list_state(codex_mode, now));
@@ -375,11 +371,9 @@ fn run() -> Result<(), String> {
                     .unwrap_or_else(|_| Err("Codex worker panicked".into()));
                 (a, c)
             });
+            drop(spinner);
             let agy_state = agy_state_res?;
             let codex_state = codex_state_res?;
-            if !json && !cached && io::stderr().is_terminal() {
-                eprint!("                                      \r");
-            }
 
             if json {
                 print_json(&serde_json::json!({
@@ -466,9 +460,8 @@ fn run() -> Result<(), String> {
             local,
             json,
         } => {
-            if !json && !cached && io::stderr().is_terminal() {
-                eprint!("Checking active Antigravity & Codex status...\r");
-            }
+            let spinner = (!json && !cached)
+                .then(|| Spinner::start("Checking active Antigravity & Codex status..."));
             let (agy_status_res, codex_status_res) = std::thread::scope(|s| {
                 let h_agy = s.spawn(|| agy.status(cached, now));
                 let h_codex = s.spawn(|| codex.status(cached, local, now));
@@ -480,11 +473,9 @@ fn run() -> Result<(), String> {
                     .unwrap_or_else(|_| Err("Codex status worker panicked".into()));
                 (a, c)
             });
+            drop(spinner);
             let agy_status = agy_status_res?;
             let codex_status = codex_status_res?;
-            if !json && !cached && io::stderr().is_terminal() {
-                eprint!("                                             \r");
-            }
             if json {
                 print_json(&serde_json::json!({
                     "agy": agy_status,
@@ -502,9 +493,7 @@ fn run() -> Result<(), String> {
             force,
             json,
         } => {
-            if !json && io::stderr().is_terminal() {
-                eprint!("Refreshing quotas...\r");
-            }
+            let spinner = (!json).then(|| Spinner::start("Refreshing Antigravity & Codex quotas..."));
             let (agy_res, codex_res) = std::thread::scope(|s| {
                 let h_agy = s.spawn(|| agy.refresh(None, all, force, now));
                 let h_codex = s.spawn(|| codex.refresh(None, true, local, now));
@@ -516,9 +505,7 @@ fn run() -> Result<(), String> {
                     .unwrap_or_else(|_| Err("Codex refresh worker panicked".into()));
                 (a, c)
             });
-            if !json && io::stderr().is_terminal() {
-                eprint!("                    \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&serde_json::json!({
                     "agy": agy_res.as_ref().ok(),
@@ -586,13 +573,10 @@ fn handle_agy(
             } else {
                 ListRefreshMode::AutoStale60s
             };
-            if !json && mode != ListRefreshMode::Cached && io::stderr().is_terminal() {
-                eprint!("Checking Antigravity quota...\r");
-            }
+            let spinner = (!json && mode != ListRefreshMode::Cached)
+                .then(|| Spinner::start("Checking Antigravity quotas..."));
             let state = app.list_state(mode, force, now)?;
-            if !json && mode != ListRefreshMode::Cached && io::stderr().is_terminal() {
-                eprint!("                             \r");
-            }
+            drop(spinner);
             if json {
                 if active {
                     let filtered: Vec<&AccountRecord> = state
@@ -651,13 +635,10 @@ fn handle_agy(
             no_refresh,
             json,
         } => {
-            if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("Saving Antigravity account and fetching quota...\r");
-            }
+            let spinner = (!json && !no_refresh)
+                .then(|| Spinner::start("Saving Antigravity account and fetching quota..."));
             let res = app.save_current(alias.as_deref(), !no_refresh, now)?;
-            if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("                                                \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&res)?;
             } else {
@@ -697,14 +678,11 @@ fn handle_agy(
                 let _ = app.restore_login(&prep);
                 return Err(err);
             }
-            if !no_refresh && io::stderr().is_terminal() {
-                eprint!("Finalizing login and fetching quota...\r");
-            }
+            let spinner = (!no_refresh)
+                .then(|| Spinner::start("Finalizing login and fetching quota..."));
             let outcome = app.finish_login(prep, alias.as_deref(), restart, !no_refresh, Utc::now())?;
+            drop(spinner);
             drop(_ctrl_c);
-            if !no_refresh && io::stderr().is_terminal() {
-                eprint!("                                      \r");
-            }
             print_login_outcome("agy", outcome);
         }
 
@@ -748,13 +726,9 @@ fn handle_agy(
             force,
             json,
         } => {
-            if !json && io::stderr().is_terminal() {
-                eprint!("Refreshing Antigravity quota...\r");
-            }
+            let spinner = (!json).then(|| Spinner::start("Refreshing Antigravity quotas..."));
             let summary = app.refresh(query.as_deref(), all, force, now)?;
-            if !json && io::stderr().is_terminal() {
-                eprint!("                               \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&summary)?;
             } else {
@@ -818,13 +792,10 @@ fn handle_agy(
         },
 
         AgyCommands::Status { cached, json } => {
-            if !json && !cached && io::stderr().is_terminal() {
-                eprint!("Checking Antigravity status...\r");
-            }
+            let spinner = (!json && !cached)
+                .then(|| Spinner::start("Checking Antigravity status..."));
             let report = app.status(cached, now)?;
-            if !json && !cached && io::stderr().is_terminal() {
-                eprint!("                              \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&report)?;
             } else {
@@ -896,13 +867,10 @@ fn handle_codex(
             } else {
                 CodexRefreshMode::AutoStale60s
             };
-            if !json && !cached && !local && io::stderr().is_terminal() {
-                eprint!("Checking Codex quota...\r");
-            }
+            let spinner = (!json && !cached && !local)
+                .then(|| Spinner::start("Checking Codex quotas..."));
             let state = app.list_state(mode, now)?;
-            if !json && !cached && !local && io::stderr().is_terminal() {
-                eprint!("                       \r");
-            }
+            drop(spinner);
             if json {
                 if active {
                     let filtered: Vec<&AccountRecord> = state
@@ -961,13 +929,10 @@ fn handle_codex(
             no_refresh,
             json,
         } => {
-            if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("Saving Codex account and fetching quota...\r");
-            }
+            let spinner = (!json && !no_refresh)
+                .then(|| Spinner::start("Saving Codex account and fetching quota..."));
             let res = app.save_current(alias.as_deref(), !no_refresh, now)?;
-            if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("                                          \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&res)?;
             } else {
@@ -1004,14 +969,11 @@ fn handle_codex(
                 let _ = app.restore_login(&prep);
                 return Err(err);
             }
-            if !no_refresh && io::stderr().is_terminal() {
-                eprint!("Finalizing Codex login and fetching quota...\r");
-            }
+            let spinner = (!no_refresh)
+                .then(|| Spinner::start("Finalizing Codex login and fetching quota..."));
             let outcome = app.finish_login(prep, alias.as_deref(), !no_refresh, Utc::now())?;
+            drop(spinner);
             drop(_ctrl_c);
-            if !no_refresh && io::stderr().is_terminal() {
-                eprint!("                                            \r");
-            }
             print_login_outcome("codex", outcome);
         }
 
@@ -1050,13 +1012,9 @@ fn handle_codex(
             local,
             json,
         } => {
-            if !json && io::stderr().is_terminal() {
-                eprint!("Refreshing Codex quota...\r");
-            }
+            let spinner = (!json).then(|| Spinner::start("Refreshing Codex quotas..."));
             let summary = app.refresh(query.as_deref(), all, local, now)?;
-            if !json && io::stderr().is_terminal() {
-                eprint!("                         \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&summary)?;
             } else {
@@ -1124,13 +1082,10 @@ fn handle_codex(
             local,
             json,
         } => {
-            if !json && !cached && !local && io::stderr().is_terminal() {
-                eprint!("Checking Codex status...\r");
-            }
+            let spinner = (!json && !cached && !local)
+                .then(|| Spinner::start("Checking Codex status..."));
             let report = app.status(cached, local, now)?;
-            if !json && !cached && !local && io::stderr().is_terminal() {
-                eprint!("                        \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&report)?;
             } else {
@@ -1144,13 +1099,10 @@ fn handle_codex(
             no_refresh,
             json,
         } => {
-            if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("Importing Codex account(s)...\r");
-            }
+            let spinner = (!json && !no_refresh)
+                .then(|| Spinner::start("Importing Codex account(s)..."));
             let report = app.import_path(path.as_deref(), alias.as_deref(), !no_refresh, now)?;
-            if !json && !no_refresh && io::stderr().is_terminal() {
-                eprint!("                             \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&report)?;
             } else {
@@ -1191,13 +1143,9 @@ fn handle_codex(
             credit,
             json,
         } => {
-            if !json && io::stderr().is_terminal() {
-                eprint!("Redeeming Codex reset credit...\r");
-            }
+            let spinner = (!json).then(|| Spinner::start("Redeeming Codex reset credit..."));
             let res = app.reset_credit(&query, credit.as_deref(), now)?;
-            if !json && io::stderr().is_terminal() {
-                eprint!("                               \r");
-            }
+            drop(spinner);
             if json {
                 print_json(&res)?;
             } else {

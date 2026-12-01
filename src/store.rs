@@ -44,6 +44,8 @@ pub struct QuotaSnapshot {
     pub buckets: BTreeMap<String, QuotaBucket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<ResetCreditsSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_models: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -471,6 +473,7 @@ mod tests {
             fetched_at: now,
             buckets,
             reset_credits: None,
+            group_models: BTreeMap::new(),
         });
         let codex_acc = sample_account("user-1::acc-1", "alice@gmail.com", Some("main"));
         let reg = Registry {

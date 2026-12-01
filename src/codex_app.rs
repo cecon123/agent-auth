@@ -1225,6 +1225,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                                 fetched_at: now,
                                 buckets: std::collections::BTreeMap::new(),
                                 reset_credits: Some(summary),
+                                group_models: std::collections::BTreeMap::new(),
                             });
                         }
                     }
@@ -1327,6 +1328,7 @@ mod tests {
                         available_count: Some(2),
                         cards: Vec::new(),
                     }),
+                    group_models: BTreeMap::new(),
                 },
             })
         }
@@ -1526,6 +1528,7 @@ mod tests {
                         fetched_at: now,
                         buckets: BTreeMap::new(),
                         reset_credits: None,
+                        group_models: BTreeMap::new(),
                     },
                 })
             }

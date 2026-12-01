@@ -327,22 +327,226 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         }
     }
 
+    fn apply_probe_result_to_record(
+        rec: &mut AccountRecord,
+        probe: crate::quota::ProbeResult,
+    ) -> Option<String> {
+        if let Some(tier) = probe.plan_tier {
+            rec.plan_tier = Some(tier);
+        }
+        if let Some(em) = probe.email {
+            if rec.email.starts_with("anon-") {
+                rec.email = em;
+            }
+        }
+        rec.quota = Some(probe.quota);
+        probe.refreshed_credential_raw
+    }
+
     fn apply_probe_to_account(&self, rec: &mut AccountRecord) -> Option<String> {
+        if self.prober.supports_isolated_parallel() {
+            let need_tier = rec.plan_tier.is_none();
+            let cred_opt = self
+                .read_active()
+                .ok()
+                .flatten()
+                .and_then(|(raw, scope)| {
+                    (parse_credential(&raw).account_id == rec.id).then_some((raw, scope))
+                })
+                .or_else(|| {
+                    self.secrets
+                        .get(MANAGED_SERVICE, &agy_key(&rec.id))
+                        .ok()
+                        .flatten()
+                        .and_then(|b| decode_bundle(&b).ok())
+                        .map(|b| (b.credential_raw, b.user_scope))
+                });
+
+            if let Some((cred_raw, user_scope)) = cred_opt {
+                if let Ok(probe) = self.prober.probe_credential(&cred_raw, need_tier) {
+                    if let Some(updated_raw) = Self::apply_probe_result_to_record(rec, probe) {
+                        if parse_credential(&updated_raw).account_id == rec.id {
+                            if let Ok(bundle) = encode_bundle(&updated_raw, user_scope.as_deref()) {
+                                let _ = self.secrets.set(
+                                    MANAGED_SERVICE,
+                                    &agy_key(&rec.id),
+                                    &managed_label(&rec.id),
+                                    &bundle,
+                                );
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+
         match self.prober.probe_active() {
             Ok(probe) => {
-                if let Some(tier) = probe.plan_tier {
-                    rec.plan_tier = Some(tier);
-                }
-                if let Some(em) = probe.email {
-                    if rec.email.starts_with("anon-") {
-                        rec.email = em;
-                    }
-                }
-                rec.quota = Some(probe.quota);
+                Self::apply_probe_result_to_record(rec, probe);
                 None
             }
             Err(err) => Some(err),
         }
+    }
+
+    fn refresh_indices_isolated_parallel(
+        &self,
+        reg: &mut Registry,
+        indices: &[usize],
+        active_pair: Option<&(String, Option<String>)>,
+    ) -> (Vec<String>, Vec<String>) {
+        struct ProbeJob {
+            idx: usize,
+            acc_id: String,
+            email: String,
+            need_tier: bool,
+            cred: Option<(String, Option<String>)>,
+            pre_err: Option<String>,
+        }
+
+        let active_id = active_pair.map(|(raw, _)| parse_credential(raw).account_id);
+        let jobs: Vec<ProbeJob> = indices
+            .iter()
+            .map(|&idx| {
+                let acc = &reg.agy[idx];
+                let need_tier = acc.plan_tier.is_none();
+                if active_id.as_deref() == Some(acc.id.as_str()) {
+                    if let Some((raw, scope)) = active_pair {
+                        return ProbeJob {
+                            idx,
+                            acc_id: acc.id.clone(),
+                            email: acc.email.clone(),
+                            need_tier,
+                            cred: Some((raw.clone(), scope.clone())),
+                            pre_err: None,
+                        };
+                    }
+                }
+                match self.secrets.get(MANAGED_SERVICE, &agy_key(&acc.id)) {
+                    Ok(Some(bundle_raw)) => match decode_bundle(&bundle_raw) {
+                        Ok(b) => ProbeJob {
+                            idx,
+                            acc_id: acc.id.clone(),
+                            email: acc.email.clone(),
+                            need_tier,
+                            cred: Some((b.credential_raw, b.user_scope)),
+                            pre_err: None,
+                        },
+                        Err(e) => ProbeJob {
+                            idx,
+                            acc_id: acc.id.clone(),
+                            email: acc.email.clone(),
+                            need_tier: false,
+                            cred: None,
+                            pre_err: Some(e),
+                        },
+                    },
+                    Ok(None) => ProbeJob {
+                        idx,
+                        acc_id: acc.id.clone(),
+                        email: acc.email.clone(),
+                        need_tier: false,
+                        cred: None,
+                        pre_err: Some("missing from OS keyring".into()),
+                    },
+                    Err(e) => ProbeJob {
+                        idx,
+                        acc_id: acc.id.clone(),
+                        email: acc.email.clone(),
+                        need_tier: false,
+                        cred: None,
+                        pre_err: Some(e),
+                    },
+                }
+            })
+            .collect();
+
+        let mut refreshed_emails = Vec::new();
+        let mut warnings = Vec::new();
+
+        type ProbeJobResult = (
+            usize,
+            String,
+            String,
+            Option<String>,
+            Result<crate::quota::ProbeResult, String>,
+        );
+
+        // Bounded concurrency (max 5 parallel `agy` processes) to keep CPU/RAM predictable
+        for chunk in jobs.chunks(5) {
+            let chunk_results: Vec<ProbeJobResult> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(chunk.len());
+                    for job in chunk {
+                        if let Some(err) = &job.pre_err {
+                            handles.push((
+                                job.idx,
+                                job.acc_id.clone(),
+                                job.email.clone(),
+                                None,
+                                None,
+                                Some(err.clone()),
+                            ));
+                            continue;
+                        }
+                        let Some((cred_raw, user_scope)) = &job.cred else {
+                            continue;
+                        };
+                        let prober = self.prober;
+                        let raw_clone = cred_raw.clone();
+                        let need_tier = job.need_tier;
+                        let h = s.spawn(move || prober.probe_credential(&raw_clone, need_tier));
+                        handles.push((
+                            job.idx,
+                            job.acc_id.clone(),
+                            job.email.clone(),
+                            user_scope.clone(),
+                            Some(h),
+                            None,
+                        ));
+                    }
+
+                    let mut out = Vec::with_capacity(handles.len());
+                    for (idx, acc_id, email, scope, handle, pre_err) in handles {
+                        if let Some(e) = pre_err {
+                            out.push((idx, acc_id, email, scope, Err(e)));
+                        } else if let Some(h) = handle {
+                            let res = match h.join() {
+                                Ok(r) => r,
+                                Err(_) => Err("Antigravity probe worker panicked".into()),
+                            };
+                            out.push((idx, acc_id, email, scope, res));
+                        }
+                    }
+                    out
+                });
+
+            for (idx, acc_id, email, user_scope, res) in chunk_results {
+                match res {
+                    Ok(probe) => {
+                        if let Some(updated_raw) =
+                            Self::apply_probe_result_to_record(&mut reg.agy[idx], probe)
+                        {
+                            if parse_credential(&updated_raw).account_id == acc_id {
+                                if let Ok(bundle) = encode_bundle(&updated_raw, user_scope.as_deref()) {
+                                    let _ = self.secrets.set(
+                                        MANAGED_SERVICE,
+                                        &agy_key(&acc_id),
+                                        &managed_label(&acc_id),
+                                        &bundle,
+                                    );
+                                }
+                            }
+                        }
+                        refreshed_emails.push(email);
+                    }
+                    Err(e) => warnings.push(format!("{email}: {e}")),
+                }
+            }
+        }
+
+        (refreshed_emails, warnings)
     }
 
     fn handle_desktop_after_change(
@@ -432,11 +636,35 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         match refresh_mode {
             ListRefreshMode::Cached => {}
             ListRefreshMode::AutoStale60s => {
-                if let Some(idx) = active_idx {
+                if self.prober.supports_isolated_parallel() {
+                    let stale_indices: Vec<usize> = reg
+                        .agy
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| {
+                            a.quota
+                                .as_ref()
+                                .map(|q| now - q.fetched_at > Duration::seconds(180))
+                                .unwrap_or(true)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !stale_indices.is_empty() {
+                        let (refreshed, warns) = self.refresh_indices_isolated_parallel(
+                            &mut reg,
+                            &stale_indices,
+                            active.as_ref(),
+                        );
+                        if !refreshed.is_empty() {
+                            save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                        }
+                        warnings.extend(warns);
+                    }
+                } else if let Some(idx) = active_idx {
                     let is_stale = reg.agy[idx]
                         .quota
                         .as_ref()
-                        .map(|q| now - q.fetched_at > Duration::seconds(60))
+                        .map(|q| now - q.fetched_at > Duration::seconds(180))
                         .unwrap_or(true);
                     if is_stale {
                         if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
@@ -448,7 +676,18 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 }
             }
             ListRefreshMode::RefreshActive => {
-                if let Some(idx) = active_idx {
+                if self.prober.supports_isolated_parallel() && !reg.agy.is_empty() {
+                    let all_indices: Vec<usize> = (0..reg.agy.len()).collect();
+                    let (refreshed, warns) = self.refresh_indices_isolated_parallel(
+                        &mut reg,
+                        &all_indices,
+                        active.as_ref(),
+                    );
+                    if !refreshed.is_empty() {
+                        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                    }
+                    warnings.extend(warns);
+                } else if let Some(idx) = active_idx {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
@@ -657,6 +896,22 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             vec![idx]
         };
 
+        if self.prober.supports_isolated_parallel() {
+            let (refreshed_emails, warnings) = self.refresh_indices_isolated_parallel(
+                &mut reg,
+                &target_indices,
+                active.as_ref(),
+            );
+            let _ = now;
+            if !refreshed_emails.is_empty() {
+                save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+            }
+            return Ok(RefreshSummary {
+                refreshed_emails,
+                warnings,
+            });
+        }
+
         let needs_inactive_swap = target_indices
             .iter()
             .any(|&i| Some(reg.agy[i].id.as_str()) != active_id.as_deref());
@@ -841,7 +1096,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 let is_stale = reg.agy[idx]
                     .quota
                     .as_ref()
-                    .map(|q| now - q.fetched_at > Duration::seconds(60))
+                    .map(|q| now - q.fetched_at > Duration::seconds(180))
                     .unwrap_or(true);
                 if is_stale {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
@@ -866,7 +1121,14 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         }
 
         let (unsaved_plan_tier, unsaved_quota) = if !cached {
-            match self.prober.probe_active() {
+            let probe_res = if self.prober.supports_isolated_parallel() {
+                self.prober
+                    .probe_credential(&active_raw, true)
+                    .or_else(|_| self.prober.probe_active())
+            } else {
+                self.prober.probe_active()
+            };
+            match probe_res {
                 Ok(p) => (p.plan_tier, Some(p.quota)),
                 Err(w) => {
                     warnings.push(w);
@@ -1208,7 +1470,9 @@ mod tests {
                     fetched_at: now,
                     buckets,
                     reset_credits: None,
+                    group_models: BTreeMap::new(),
                 },
+                refreshed_credential_raw: None,
             })
         }
     }
@@ -1541,6 +1805,92 @@ mod tests {
         for payload in [save_json, list_json, status_json, sw_json] {
             assert!(!payload.contains(secret_at), "JSON leaked access token");
             assert!(!payload.contains(secret_rt), "JSON leaked refresh token");
+        }
+    }
+
+    #[test]
+    fn test_isolated_parallel_refresh_works_while_desktop_running_without_swapping_active() {
+        struct IsolatedMockProber;
+        impl QuotaProber for IsolatedMockProber {
+            fn supports_isolated_parallel(&self) -> bool {
+                true
+            }
+            fn probe_active(&self) -> Result<ProbeResult, String> {
+                panic!("isolated parallel prober must not fall back to probe_active");
+            }
+            fn probe_credential(
+                &self,
+                credential_raw: &str,
+                need_tier: bool,
+            ) -> Result<ProbeResult, String> {
+                let parsed = parse_credential(credential_raw);
+                let mut buckets = BTreeMap::new();
+                buckets.insert(
+                    "gemini-5h".into(),
+                    QuotaBucket {
+                        remaining_fraction: Some(0.75),
+                        remaining_amount: None,
+                        reset_time: None,
+                        reset_in_seconds: Some(3600),
+                        disabled: false,
+                    },
+                );
+                let mut group_models = BTreeMap::new();
+                group_models.insert("gemini".into(), vec!["Gemini 4 Neon".into()]);
+                Ok(ProbeResult {
+                    email: parsed.email,
+                    plan_tier: need_tier.then(|| "Google AI Pro".into()),
+                    quota: QuotaSnapshot {
+                        fetched_at: Utc::now(),
+                        buckets,
+                        reset_credits: None,
+                        group_models,
+                    },
+                    refreshed_credential_raw: None,
+                })
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::running();
+        let prober = IsolatedMockProber;
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets
+            .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice)
+            .unwrap();
+        app.save_current(Some("alice"), false, now()).unwrap();
+
+        let bob = cred_json("bob@gmail.com", "ya29.b", "1//rt_b");
+        secrets
+            .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &bob)
+            .unwrap();
+        app.save_current(Some("bob"), false, now()).unwrap();
+
+        // Desktop is running and force=false, yet isolated parallel refresh must succeed
+        // for BOTH accounts without ever touching ACTIVE_SERVICE!
+        let summary = app.refresh(None, true, false, now()).unwrap();
+        assert_eq!(summary.refreshed_emails.len(), 2);
+        assert!(summary.warnings.is_empty());
+        assert_eq!(
+            secrets
+                .get(ACTIVE_SERVICE, ACTIVE_USERNAME)
+                .unwrap()
+                .as_deref(),
+            Some(bob.as_str())
+        );
+
+        let reg = load_registry(&paths.registry_file).unwrap();
+        assert_eq!(reg.agy.len(), 2);
+        for acc in &reg.agy {
+            assert_eq!(acc.plan_tier.as_deref(), Some("Google AI Pro"));
+            assert_eq!(
+                acc.quota.as_ref().unwrap().group_models["gemini"],
+                vec!["Gemini 4 Neon"]
+            );
         }
     }
 }

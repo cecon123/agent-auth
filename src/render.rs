@@ -2,7 +2,70 @@ use crate::store::{AccountRecord, QuotaBucket};
 use chrono::{DateTime, Local, Utc};
 use dialoguer::console::{Key, Term, measure_text_width};
 use std::fmt::Write;
-use std::io::Write as IoWrite;
+use std::io::{self, IsTerminal, Write as IoWrite};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration as StdDuration, Instant};
+
+pub struct Spinner {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Spinner {
+    pub fn start(message: impl Into<String>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        if !io::stderr().is_terminal() {
+            return Self { stop, handle: None };
+        }
+        let color = std::env::var_os("NO_COLOR").is_none();
+        let msg = message.into();
+        let stop_flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let started = Instant::now();
+            let mut idx = 0usize;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let frame = FRAMES[idx % FRAMES.len()];
+                let elapsed = started.elapsed().as_secs_f64();
+                let line = if color {
+                    format!("\r\x1b[2K{BOLD_CYAN}{frame}{RESET} {msg} {GRAY}{elapsed:.1}s{RESET}")
+                } else {
+                    format!("\r\x1b[2K{frame} {msg} {elapsed:.1}s")
+                };
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(line.as_bytes()).and_then(|_| err.flush());
+                drop(err);
+                idx = idx.wrapping_add(1);
+                std::thread::sleep(StdDuration::from_millis(80));
+            }
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(b"\r\x1b[2K").and_then(|_| err.flush());
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn stop(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RenderOptions {
@@ -392,6 +455,41 @@ fn render_card_header_row(
     box_split_row(&left, &right, opts)
 }
 
+fn wrap_model_list(models: &[String], max_width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for (i, m) in models.iter().enumerate() {
+        let token = if i + 1 < models.len() {
+            format!("{m},")
+        } else {
+            m.clone()
+        };
+        if current.is_empty() {
+            current = token;
+        } else if measure_text_width(&current) + 1 + measure_text_width(&token) <= max_width {
+            current.push(' ');
+            current.push_str(&token);
+        } else {
+            lines.push(current);
+            current = token;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn write_group_models(out: &mut String, models: Option<&Vec<String>>, opts: RenderOptions) {
+    let Some(list) = models.filter(|m| !m.is_empty()) else {
+        return;
+    };
+    for line in wrap_model_list(list, INNER_WIDTH.saturating_sub(2)) {
+        let content = format!("  {}", paint(&line, GRAY, opts));
+        let _ = writeln!(out, "{}", box_row(&content, opts));
+    }
+}
+
 pub fn render_account_card(
     index_1based: usize,
     acc: &AccountRecord,
@@ -453,6 +551,7 @@ pub fn render_account_card(
                 rendered_keys.push("gemini-5h");
                 rendered_keys.push("gemini-weekly");
                 write_group_header(&mut out, "Gemini Models");
+                write_group_models(&mut out, snapshot.group_models.get("gemini"), opts);
                 if let Some(b) = g5 {
                     let _ = writeln!(
                         out,
@@ -476,6 +575,7 @@ pub fn render_account_card(
                 rendered_keys.push("3p-5h");
                 rendered_keys.push("3p-weekly");
                 write_group_header(&mut out, "Claude & GPT Models");
+                write_group_models(&mut out, snapshot.group_models.get("3p"), opts);
                 if let Some(b) = t5 {
                     let _ = writeln!(
                         out,
@@ -1418,6 +1518,13 @@ mod tests {
                 fetched_at: now,
                 buckets,
                 reset_credits: None,
+                group_models: BTreeMap::from([
+                    (
+                        "gemini".into(),
+                        vec!["Gemini 4 Neon".into(), "Gemini 4 Carbon".into()],
+                    ),
+                    ("3p".into(), vec!["Claude Opus 5.5".into()]),
+                ]),
             }),
             saved_at: now,
             last_used_at: Some(now),
@@ -1578,6 +1685,7 @@ mod tests {
             fetched_at: now,
             buckets: cb,
             reset_credits: None,
+            group_models: BTreeMap::new(),
         });
         let accounts = vec![acc1, acc2];
         let sel = vec![true, false];

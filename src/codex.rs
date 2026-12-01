@@ -506,6 +506,7 @@ pub fn parse_wham_usage(raw: &str, now: DateTime<Utc>) -> Result<CodexUsageFetch
             fetched_at: now,
             buckets,
             reset_credits,
+            group_models: BTreeMap::new(),
         },
     })
 }
@@ -742,6 +743,7 @@ pub fn scan_latest_rollout_quota(
                     fetched_at: now,
                     buckets,
                     reset_credits: None,
+                    group_models: BTreeMap::new(),
                 },
             }));
         }
