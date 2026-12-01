@@ -1,10 +1,10 @@
-use agy_auth::app::{App, ListRefreshMode, LoginOutcome};
-use agy_auth::cli::{AliasAction, Cli, Commands};
-use agy_auth::desktop::PlatformDesktopControl;
-use agy_auth::quota::{AgyPtyProber, write_capture_atomic};
-use agy_auth::render::{RenderOptions, render_account_card, render_account_list, render_picker_item};
-use agy_auth::secret::platform_secret_store;
-use agy_auth::store::{AccountRecord, ConfigPaths};
+use agent_auth::app::{App, ListRefreshMode, LoginOutcome};
+use agent_auth::cli::{AliasAction, Cli, Commands};
+use agent_auth::desktop::PlatformDesktopControl;
+use agent_auth::quota::{AgyPtyProber, write_capture_atomic};
+use agent_auth::render::{RenderOptions, render_account_card, render_account_list, render_picker_item};
+use agent_auth::secret::platform_secret_store;
+use agent_auth::store::{AccountRecord, ConfigPaths};
 use chrono::Utc;
 use clap::{CommandFactory, Parser};
 use dialoguer::{Confirm, MultiSelect, Select};
@@ -534,6 +534,7 @@ fn run() -> Result<(), String> {
                             alias: None,
                             auth_method: None,
                             plan_tier: report.unsaved_plan_tier.clone(),
+                            account_name: None,
                             quota: report.unsaved_quota.clone(),
                             saved_at: now,
                             last_used_at: Some(now),

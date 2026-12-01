@@ -4,7 +4,26 @@ use std::sync::Mutex;
 pub const ACTIVE_SERVICE: &str = "gemini";
 pub const ACTIVE_USERNAME: &str = "antigravity";
 pub const ACTIVE_LABEL: &str = "Password for 'antigravity' on 'gemini'";
-pub const MANAGED_SERVICE: &str = "agy-auth";
+pub const MANAGED_SERVICE: &str = "agent-auth";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Agy,
+    Codex,
+}
+
+impl Provider {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Provider::Agy => "agy",
+            Provider::Codex => "codex",
+        }
+    }
+}
+
+pub fn managed_username(provider: Provider, account_id: &str) -> String {
+    format!("{}::{account_id}", provider.prefix())
+}
 
 /// Windows CRED_MAX_CREDENTIAL_BLOB_SIZE is 2560 bytes; keep managed chunks safely below it.
 pub const WIN_MAX_BLOB_SIZE: usize = 2560;

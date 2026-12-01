@@ -86,6 +86,7 @@ pub fn parse_statusline_payload(
         quota: QuotaSnapshot {
             fetched_at: now,
             buckets,
+            reset_credits: None,
         },
     }))
 }

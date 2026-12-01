@@ -441,9 +441,11 @@ mod tests {
             alias: Some("personal".into()),
             auth_method: Some("oauth".into()),
             plan_tier: Some("Google AI Pro".into()),
+            account_name: None,
             quota: Some(QuotaSnapshot {
                 fetched_at: now,
                 buckets,
+                reset_credits: None,
             }),
             saved_at: now,
             last_used_at: Some(now),

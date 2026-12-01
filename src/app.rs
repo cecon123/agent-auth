@@ -4,7 +4,8 @@ use crate::credential::{
 use crate::desktop::{DesktopControl, RestartOutcome};
 use crate::quota::QuotaProber;
 use crate::secret::{
-    ACTIVE_LABEL, ACTIVE_SERVICE, ACTIVE_USERNAME, MANAGED_SERVICE, SecretStore,
+    ACTIVE_LABEL, ACTIVE_SERVICE, ACTIVE_USERNAME, MANAGED_SERVICE, Provider, SecretStore,
+    managed_username,
 };
 use crate::store::{
     AccountRecord, ConfigPaths, QuotaSnapshot, Registry, load_registry, read_user_scope,
@@ -111,7 +112,11 @@ pub struct App<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> {
 }
 
 fn managed_label(account_id: &str) -> String {
-    format!("agy-auth profile: {account_id}")
+    format!("agent-auth agy profile: {account_id}")
+}
+
+fn agy_key(account_id: &str) -> String {
+    managed_username(Provider::Agy, account_id)
 }
 
 struct ActiveSessionGuard<'a, S: SecretStore> {
@@ -167,16 +172,16 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         now: DateTime<Utc>,
     ) -> Result<(usize, bool), String> {
         let parsed = parse_credential(raw);
-        let existing_idx = reg.accounts.iter().position(|a| a.id == parsed.account_id);
+        let existing_idx = reg.agy.iter().position(|a| a.id == parsed.account_id);
 
         if let Some(al) = alias {
-            validate_alias(al, &reg.accounts, Some(&parsed.account_id))?;
+            validate_alias(al, &reg.agy, Some(&parsed.account_id))?;
         }
 
         let bundle = encode_bundle(raw, scope)?;
         self.secrets.set(
             MANAGED_SERVICE,
-            &parsed.account_id,
+            &agy_key(&parsed.account_id),
             &managed_label(&parsed.account_id),
             &bundle,
         )?;
@@ -187,7 +192,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             .unwrap_or_else(|| parsed.account_id.clone());
 
         if let Some(idx) = existing_idx {
-            let rec = &mut reg.accounts[idx];
+            let rec = &mut reg.agy[idx];
             rec.email = email;
             if parsed.auth_method.is_some() {
                 rec.auth_method = parsed.auth_method;
@@ -198,17 +203,18 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             rec.last_used_at = Some(now);
             Ok((idx, true))
         } else {
-            reg.accounts.push(AccountRecord {
+            reg.agy.push(AccountRecord {
                 id: parsed.account_id,
                 email,
                 alias: alias.map(|s| s.trim().to_owned()),
                 auth_method: parsed.auth_method,
                 plan_tier: None,
+                account_name: None,
                 quota: None,
                 saved_at: now,
                 last_used_at: Some(now),
             });
-            Ok((reg.accounts.len() - 1, false))
+            Ok((reg.agy.len() - 1, false))
         }
     }
 
@@ -281,7 +287,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         save_registry(&self.paths.registry_file, &reg)?;
 
         let quota_warning = if fetch_quota {
-            let warn = self.apply_probe_to_account(&mut reg.accounts[idx]);
+            let warn = self.apply_probe_to_account(&mut reg.agy[idx]);
             if warn.is_none() {
                 save_registry(&self.paths.registry_file, &reg)?;
             }
@@ -291,7 +297,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         };
 
         Ok(SaveResult {
-            account: reg.accounts[idx].clone(),
+            account: reg.agy[idx].clone(),
             row_number: idx + 1,
             updated_existing,
             quota_warning,
@@ -312,19 +318,19 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         let mut warnings = Vec::new();
         let active_idx = active_id
             .as_ref()
-            .and_then(|aid| reg.accounts.iter().position(|a| &a.id == aid));
+            .and_then(|aid| reg.agy.iter().position(|a| &a.id == aid));
 
         match refresh_mode {
             ListRefreshMode::Cached => {}
             ListRefreshMode::AutoStale60s => {
                 if let Some(idx) = active_idx {
-                    let is_stale = reg.accounts[idx]
+                    let is_stale = reg.agy[idx]
                         .quota
                         .as_ref()
                         .map(|q| now - q.fetched_at > Duration::seconds(60))
                         .unwrap_or(true);
                     if is_stale {
-                        if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                        if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                             warnings.push(w);
                         } else {
                             save_registry(&self.paths.registry_file, &reg)?;
@@ -334,7 +340,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             }
             ListRefreshMode::RefreshActive => {
                 if let Some(idx) = active_idx {
-                    if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                    if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
                         save_registry(&self.paths.registry_file, &reg)?;
@@ -355,7 +361,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         };
 
         Ok(ListState {
-            accounts: reg.accounts,
+            accounts: reg.agy,
             active_id,
             unsaved_active_email,
             warnings,
@@ -370,17 +376,17 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         now: DateTime<Utc>,
     ) -> Result<SwitchResult, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
-        let target_idx = resolve_selector(&reg.accounts, query)?;
-        let target_id = reg.accounts[target_idx].id.clone();
-        let target_email = reg.accounts[target_idx].email.clone();
+        let target_idx = resolve_selector(&reg.agy, query)?;
+        let target_id = reg.agy[target_idx].id.clone();
+        let target_email = reg.agy[target_idx].email.clone();
 
         // Read & validate target keyring bundle BEFORE mutating anything!
         let target_bundle_raw = self
             .secrets
-            .get(MANAGED_SERVICE, &target_id)?
+            .get(MANAGED_SERVICE, &agy_key(&target_id))?
             .ok_or_else(|| {
                 format!(
-                    "Account '{target_email}' is missing from the OS keyring. Remove it with 'agy-auth remove {query}' or re-save it."
+                    "Account '{target_email}' is missing from the OS keyring. Remove it with 'agent-auth agy remove {query}' or re-save it."
                 )
             })?;
         let target_bundle = decode_bundle(&target_bundle_raw)?;
@@ -395,12 +401,12 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 let synced = encode_bundle(&active_raw, active_scope.as_deref())?;
                 self.secrets.set(
                     MANAGED_SERVICE,
-                    &target_id,
+                    &agy_key(&target_id),
                     &managed_label(&target_id),
                     &synced,
                 )?;
                 if refresh {
-                    if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[target_idx]) {
+                    if let Some(w) = self.apply_probe_to_account(&mut reg.agy[target_idx]) {
                         notes.push(format!("Quota refresh warning: {w}"));
                     }
                     save_registry(&self.paths.registry_file, &reg)?;
@@ -408,7 +414,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 let (desktop_running, desktop_restarted) =
                     self.handle_desktop_after_change(restart, &mut notes)?;
                 return Ok(SwitchResult {
-                    account: reg.accounts[target_idx].clone(),
+                    account: reg.agy[target_idx].clone(),
                     row_number: target_idx + 1,
                     already_active: true,
                     auto_saved_previous: None,
@@ -420,18 +426,18 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
             // Preserve outgoing active account (sync refreshed token or auto-save if unmanaged)
             if let Some(existing_idx) = reg
-                .accounts
+                .agy
                 .iter()
                 .position(|a| a.id == active_parsed.account_id)
             {
                 let synced = encode_bundle(&active_raw, active_scope.as_deref())?;
                 self.secrets.set(
                     MANAGED_SERVICE,
-                    &active_parsed.account_id,
+                    &agy_key(&active_parsed.account_id),
                     &managed_label(&active_parsed.account_id),
                     &synced,
                 )?;
-                reg.accounts[existing_idx].last_used_at = Some(now);
+                reg.agy[existing_idx].last_used_at = Some(now);
             } else {
                 let (saved_idx, _) = self.upsert_credential_into_store(
                     &mut reg,
@@ -440,7 +446,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     None,
                     now,
                 )?;
-                let saved_email = reg.accounts[saved_idx].email.clone();
+                let saved_email = reg.agy[saved_idx].email.clone();
                 notes.push(format!(
                     "Auto-saved previously unmanaged active account ({saved_email}) as row {:02}.",
                     saved_idx + 1
@@ -461,9 +467,9 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             target_bundle.user_scope.as_deref(),
         )?;
 
-        reg.accounts[target_idx].last_used_at = Some(now);
+        reg.agy[target_idx].last_used_at = Some(now);
         if refresh {
-            if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[target_idx]) {
+            if let Some(w) = self.apply_probe_to_account(&mut reg.agy[target_idx]) {
                 notes.push(format!("Quota refresh warning: {w}"));
             }
         }
@@ -473,7 +479,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             self.handle_desktop_after_change(restart, &mut notes)?;
 
         Ok(SwitchResult {
-            account: reg.accounts[target_idx].clone(),
+            account: reg.agy[target_idx].clone(),
             row_number: target_idx + 1,
             already_active: false,
             auto_saved_previous,
@@ -490,14 +496,14 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         now: DateTime<Utc>,
     ) -> Result<SwitchResult, String> {
         let reg = load_registry(&self.paths.registry_file)?;
-        if reg.accounts.is_empty() {
-            return Err("No saved accounts. Run 'agy-auth save' or 'agy-auth login' first.".into());
+        if reg.agy.is_empty() {
+            return Err("No saved Antigravity accounts. Run 'agent-auth agy save' or 'agent-auth agy login' first.".into());
         }
         let next_idx = match self.read_active()? {
             Some((raw, _)) => {
                 let active_id = parse_credential(&raw).account_id;
-                match reg.accounts.iter().position(|a| a.id == active_id) {
-                    Some(idx) => (idx + 1) % reg.accounts.len(),
+                match reg.agy.iter().position(|a| a.id == active_id) {
+                    Some(idx) => (idx + 1) % reg.agy.len(),
                     None => 0,
                 }
             }
@@ -515,8 +521,8 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         now: DateTime<Utc>,
     ) -> Result<RefreshSummary, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
-        if reg.accounts.is_empty() {
-            return Err("No saved accounts to refresh. Run 'agy-auth save' or 'agy-auth login' first.".into());
+        if reg.agy.is_empty() {
+            return Err("No saved Antigravity accounts to refresh. Run 'agent-auth agy save' or 'agent-auth agy login' first.".into());
         }
 
         let active = self.read_active()?;
@@ -525,26 +531,26 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             .map(|(raw, _)| parse_credential(raw).account_id);
 
         let target_indices: Vec<usize> = if all {
-            (0..reg.accounts.len()).collect()
+            (0..reg.agy.len()).collect()
         } else if let Some(q) = query {
-            vec![resolve_selector(&reg.accounts, q)?]
+            vec![resolve_selector(&reg.agy, q)?]
         } else {
             let aid = active_id.as_deref().ok_or_else(|| {
                 "No active Antigravity session to refresh. Pass a selector or '--all'.".to_string()
             })?;
             let idx = reg
-                .accounts
+                .agy
                 .iter()
                 .position(|a| a.id == aid)
                 .ok_or_else(|| {
-                    "Active session is not saved yet. Run 'agy-auth save' first.".to_string()
+                    "Active session is not saved yet. Run 'agent-auth agy save' first.".to_string()
                 })?;
             vec![idx]
         };
 
         let needs_inactive_swap = target_indices
             .iter()
-            .any(|&i| Some(reg.accounts[i].id.as_str()) != active_id.as_deref());
+            .any(|&i| Some(reg.agy[i].id.as_str()) != active_id.as_deref());
 
         if needs_inactive_swap && self.desktop.detect_pid().is_some() && !force {
             return Err(
@@ -557,11 +563,11 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
         // First probe active account directly if included (zero swap)
         for &idx in &target_indices {
-            if Some(reg.accounts[idx].id.as_str()) == active_id.as_deref() {
-                if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
-                    warnings.push(format!("{}: {w}", reg.accounts[idx].email));
+            if Some(reg.agy[idx].id.as_str()) == active_id.as_deref() {
+                if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
+                    warnings.push(format!("{}: {w}", reg.agy[idx].email));
                 } else {
-                    refreshed_emails.push(reg.accounts[idx].email.clone());
+                    refreshed_emails.push(reg.agy[idx].email.clone());
                 }
             }
         }
@@ -580,12 +586,12 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             };
 
             for &idx in &target_indices {
-                if Some(reg.accounts[idx].id.as_str()) == active_id.as_deref() {
+                if Some(reg.agy[idx].id.as_str()) == active_id.as_deref() {
                     continue;
                 }
-                let acc_id = reg.accounts[idx].id.clone();
-                let acc_email = reg.accounts[idx].email.clone();
-                let bundle_raw = match self.secrets.get(MANAGED_SERVICE, &acc_id)? {
+                let acc_id = reg.agy[idx].id.clone();
+                let acc_email = reg.agy[idx].email.clone();
+                let bundle_raw = match self.secrets.get(MANAGED_SERVICE, &agy_key(&acc_id))? {
                     Some(b) => b,
                     None => {
                         warnings.push(format!("{acc_email}: missing from OS keyring"));
@@ -608,7 +614,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 )?;
                 write_user_scope(&self.paths.user_scope_file, bundle.user_scope.as_deref())?;
 
-                if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                     warnings.push(format!("{acc_email}: {w}"));
                 } else {
                     refreshed_emails.push(acc_email);
@@ -620,7 +626,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                         let synced = encode_bundle(&latest_raw, latest_scope.as_deref())?;
                         let _ = self.secrets.set(
                             MANAGED_SERVICE,
-                            &acc_id,
+                            &agy_key(&acc_id),
                             &managed_label(&acc_id),
                             &synced,
                         );
@@ -640,8 +646,8 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
     pub fn remove(&self, queries: &[String], all: bool) -> Result<RemoveResult, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
-        if reg.accounts.is_empty() {
-            return Err("No saved accounts to remove.".into());
+        if reg.agy.is_empty() {
+            return Err("No saved Antigravity accounts to remove.".into());
         }
 
         let active_id = self
@@ -649,11 +655,11 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             .map(|(raw, _)| parse_credential(&raw).account_id);
 
         let indices: BTreeSet<usize> = if all {
-            (0..reg.accounts.len()).collect()
+            (0..reg.agy.len()).collect()
         } else {
             let mut set = BTreeSet::new();
             for q in queries {
-                set.insert(resolve_selector(&reg.accounts, q)?);
+                set.insert(resolve_selector(&reg.agy, q)?);
             }
             set
         };
@@ -663,11 +669,11 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
         // Delete in descending index order so Vec::remove doesn't shift remaining indices
         for &idx in indices.iter().rev() {
-            let acc = reg.accounts.remove(idx);
+            let acc = reg.agy.remove(idx);
             if active_id.as_deref() == Some(acc.id.as_str()) {
                 removed_was_active = true;
             }
-            self.secrets.delete(MANAGED_SERVICE, &acc.id)?;
+            self.secrets.delete(MANAGED_SERVICE, &agy_key(&acc.id))?;
             removed_emails.push(acc.email);
         }
         removed_emails.reverse();
@@ -681,20 +687,20 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
     pub fn set_alias(&self, query: &str, alias: &str) -> Result<AccountRecord, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
-        let idx = resolve_selector(&reg.accounts, query)?;
-        let id = reg.accounts[idx].id.clone();
-        validate_alias(alias, &reg.accounts, Some(&id))?;
-        reg.accounts[idx].alias = Some(alias.trim().to_owned());
+        let idx = resolve_selector(&reg.agy, query)?;
+        let id = reg.agy[idx].id.clone();
+        validate_alias(alias, &reg.agy, Some(&id))?;
+        reg.agy[idx].alias = Some(alias.trim().to_owned());
         save_registry(&self.paths.registry_file, &reg)?;
-        Ok(reg.accounts[idx].clone())
+        Ok(reg.agy[idx].clone())
     }
 
     pub fn clear_alias(&self, query: &str) -> Result<AccountRecord, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
-        let idx = resolve_selector(&reg.accounts, query)?;
-        reg.accounts[idx].alias = None;
+        let idx = resolve_selector(&reg.agy, query)?;
+        reg.agy[idx].alias = None;
         save_registry(&self.paths.registry_file, &reg)?;
-        Ok(reg.accounts[idx].clone())
+        Ok(reg.agy[idx].clone())
     }
 
     pub fn status(&self, cached: bool, now: DateTime<Utc>) -> Result<StatusReport, String> {
@@ -711,7 +717,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 token_status: None,
                 unsaved_quota: None,
                 unsaved_plan_tier: None,
-                total_saved: reg.accounts.len(),
+                total_saved: reg.agy.len(),
                 desktop_running,
                 warnings,
             });
@@ -721,15 +727,15 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         let t_status = token_status(&parsed, now);
         let email = parsed.email.unwrap_or_else(|| parsed.account_id.clone());
 
-        if let Some(idx) = reg.accounts.iter().position(|a| a.id == parsed.account_id) {
+        if let Some(idx) = reg.agy.iter().position(|a| a.id == parsed.account_id) {
             if !cached {
-                let is_stale = reg.accounts[idx]
+                let is_stale = reg.agy[idx]
                     .quota
                     .as_ref()
                     .map(|q| now - q.fetched_at > Duration::seconds(60))
                     .unwrap_or(true);
                 if is_stale {
-                    if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                    if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
                         save_registry(&self.paths.registry_file, &reg)?;
@@ -737,14 +743,14 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 }
             }
             return Ok(StatusReport {
-                active_email: Some(reg.accounts[idx].email.clone()),
-                active_account: Some(reg.accounts[idx].clone()),
+                active_email: Some(reg.agy[idx].email.clone()),
+                active_account: Some(reg.agy[idx].clone()),
                 active_row_number: Some(idx + 1),
                 active_managed: true,
                 token_status: Some(t_status),
                 unsaved_quota: None,
                 unsaved_plan_tier: None,
-                total_saved: reg.accounts.len(),
+                total_saved: reg.agy.len(),
                 desktop_running,
                 warnings,
             });
@@ -770,7 +776,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             token_status: Some(t_status),
             unsaved_quota,
             unsaved_plan_tier,
-            total_saved: reg.accounts.len(),
+            total_saved: reg.agy.len(),
             desktop_running,
             warnings,
         })
@@ -780,7 +786,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         // Validate alias upfront BEFORE mutating keyring or launching browser sign-in
         if let Some(al) = alias {
             let reg = load_registry(&self.paths.registry_file)?;
-            validate_alias(al, &reg.accounts, None)?;
+            validate_alias(al, &reg.agy, None)?;
         }
 
         let desktop_running = self.desktop.detect_pid().is_some();
@@ -799,7 +805,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 self.upsert_credential_into_store(&mut reg, &raw, scope.as_deref(), None, now)?;
             save_registry(&self.paths.registry_file, &reg)?;
             if !existed {
-                auto_saved_email = Some(reg.accounts[idx].email.clone());
+                auto_saved_email = Some(reg.agy[idx].email.clone());
             }
             previous_account_id = Some(parsed.account_id);
             previous_refresh_hash = parsed.refresh_token_hash;
@@ -861,7 +867,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             )?;
             save_registry(&self.paths.registry_file, &reg)?;
             return Ok(LoginOutcome::UnchangedAccount {
-                email: reg.accounts[idx].email.clone(),
+                email: reg.agy[idx].email.clone(),
             });
         }
 
@@ -878,7 +884,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
         let mut notes = Vec::new();
         if fetch_quota {
-            if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+            if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                 notes.push(format!("Quota refresh warning: {w}"));
             } else {
                 save_registry(&self.paths.registry_file, &reg)?;
@@ -889,7 +895,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             self.handle_desktop_after_change(restart, &mut notes)?;
 
         Ok(LoginOutcome::Added {
-            account: reg.accounts[idx].clone(),
+            account: reg.agy[idx].clone(),
             row_number: idx + 1,
             updated_existing,
             desktop_running,
@@ -972,6 +978,7 @@ mod tests {
                 quota: QuotaSnapshot {
                     fetched_at: now,
                     buckets,
+                    reset_credits: None,
                 },
             })
         }
@@ -1085,7 +1092,7 @@ mod tests {
 
         // Switch back to Alice, then externally delete Bob from keyring
         app.switch_to("alice", false, false, now()).unwrap();
-        secrets.delete(MANAGED_SERVICE, "bob@gmail.com::oauth").unwrap();
+        secrets.delete(MANAGED_SERVICE, &agy_key("bob@gmail.com::oauth")).unwrap();
 
         let err = app.switch_to("bob", false, false, now()).unwrap_err();
         assert!(err.contains("bob@gmail.com") || err.contains("keyring"));
@@ -1180,8 +1187,8 @@ mod tests {
             fn probe_active(&self) -> Result<ProbeResult, String> {
                 // Registry MUST already be written before the slow probe begins!
                 let reg = load_registry(&self.registry_path).unwrap();
-                assert_eq!(reg.accounts.len(), 1);
-                assert_eq!(reg.accounts[0].email, "alice@gmail.com");
+                assert_eq!(reg.agy.len(), 1);
+                assert_eq!(reg.agy[0].email, "alice@gmail.com");
                 Err("simulated Ctrl+C or timeout during probe".into())
             }
         }
@@ -1275,7 +1282,7 @@ mod tests {
         let res = app.remove(&["alice".into()], false).unwrap();
         assert!(res.removed_was_active);
         assert_eq!(res.removed_emails, vec!["alice@gmail.com"]);
-        assert_eq!(secrets.get(MANAGED_SERVICE, "alice@gmail.com::oauth").unwrap(), None);
+        assert_eq!(secrets.get(MANAGED_SERVICE, &agy_key("alice@gmail.com::oauth")).unwrap(), None);
         // Active slot must stay untouched
         assert_eq!(
             secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),

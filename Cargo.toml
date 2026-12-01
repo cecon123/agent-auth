@@ -1,10 +1,11 @@
 [package]
-name = "agy-auth"
+name = "agent-auth"
 version = "0.1.0"
 edition = "2021"
-description = "Fast, secure multi-account switcher and quota viewer for Antigravity CLI & Desktop"
+description = "Fast, secure multi-account switcher and quota viewer for Antigravity (agy) and OpenAI Codex (codex)"
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
@@ -13,6 +14,8 @@ portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+ureq = "3"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

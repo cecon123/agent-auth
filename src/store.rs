@@ -16,10 +16,29 @@ pub struct QuotaBucket {
     pub disabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetCreditCard {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetCreditsSummary {
+    pub available_count: Option<i64>,
+    #[serde(default)]
+    pub cards: Vec<ResetCreditCard>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaSnapshot {
     pub fetched_at: DateTime<Utc>,
     pub buckets: BTreeMap<String, QuotaBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<ResetCreditsSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +48,8 @@ pub struct AccountRecord {
     pub alias: Option<String>,
     pub auth_method: Option<String>,
     pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     pub quota: Option<QuotaSnapshot>,
     pub saved_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
@@ -37,14 +58,18 @@ pub struct AccountRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Registry {
     pub version: u32,
-    pub accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    pub agy: Vec<AccountRecord>,
+    #[serde(default)]
+    pub codex: Vec<AccountRecord>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            version: 1,
-            accounts: Vec::new(),
+            version: 2,
+            agy: Vec::new(),
+            codex: Vec::new(),
         }
     }
 }
@@ -54,20 +79,60 @@ pub struct ConfigPaths {
     pub registry_file: PathBuf,
     pub user_scope_file: PathBuf,
     pub desktop_singleton_lock: PathBuf,
+    pub codex_home: PathBuf,
+    pub codex_auth_file: PathBuf,
+    pub codex_accounts_dir: PathBuf,
+    pub codex_sessions_dir: PathBuf,
 }
 
 impl ConfigPaths {
     pub fn from_env() -> Result<Self, String> {
         let root = resolve_config_root()?;
-        Ok(Self::from_config_root(root))
+        let codex_home = resolve_codex_home()?;
+        Ok(Self::from_roots(root, codex_home))
     }
 
     pub fn from_config_root(root: PathBuf) -> Self {
+        let codex_home = root.join("codex-home");
+        Self::from_roots(root, codex_home)
+    }
+
+    pub fn from_roots(config_root: PathBuf, codex_home: PathBuf) -> Self {
         Self {
-            registry_file: root.join("agy-auth").join("registry.json"),
-            user_scope_file: root.join("antigravity").join("credential-user-scope"),
-            desktop_singleton_lock: root.join("Antigravity").join("SingletonLock"),
+            registry_file: config_root.join("agent-auth").join("registry.json"),
+            user_scope_file: config_root.join("antigravity").join("credential-user-scope"),
+            desktop_singleton_lock: config_root.join("Antigravity").join("SingletonLock"),
+            codex_auth_file: codex_home.join("auth.json"),
+            codex_accounts_dir: codex_home.join("accounts"),
+            codex_sessions_dir: codex_home.join("sessions"),
+            codex_home,
         }
+    }
+}
+
+fn resolve_codex_home() -> Result<PathBuf, String> {
+    if let Ok(ch) = std::env::var("CODEX_HOME") {
+        if !ch.trim().is_empty() {
+            return Ok(PathBuf::from(ch));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return Ok(PathBuf::from(profile).join(".codex"));
+            }
+        }
+        Err("Could not determine Codex directory (%CODEX_HOME% and %USERPROFILE% are unset)".into())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return Ok(PathBuf::from(home).join(".codex"));
+            }
+        }
+        Err("Could not determine Codex directory ($CODEX_HOME and $HOME are unset)".into())
     }
 }
 
@@ -118,7 +183,7 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ensure_parent_dir(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
@@ -342,6 +407,7 @@ mod tests {
             alias: alias.map(Into::into),
             auth_method: Some("oauth".into()),
             plan_tier: Some("Google AI Pro".into()),
+            account_name: None,
             quota: None,
             saved_at: now,
             last_used_at: Some(now),
@@ -351,7 +417,7 @@ mod tests {
     #[test]
     fn test_registry_atomic_save_load_and_permissions() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("agy-auth").join("registry.json");
+        let path = tmp.path().join("agent-auth").join("registry.json");
 
         assert_eq!(load_registry(&path).unwrap(), Registry::default());
 
@@ -370,10 +436,16 @@ mod tests {
             },
         );
         let mut acc = sample_account("alice@gmail.com::oauth", "alice@gmail.com", Some("personal"));
-        acc.quota = Some(QuotaSnapshot { fetched_at: now, buckets });
+        acc.quota = Some(QuotaSnapshot {
+            fetched_at: now,
+            buckets,
+            reset_credits: None,
+        });
+        let codex_acc = sample_account("user-1::acc-1", "alice@gmail.com", Some("main"));
         let reg = Registry {
-            version: 1,
-            accounts: vec![acc],
+            version: 2,
+            agy: vec![acc],
+            codex: vec![codex_acc],
         };
 
         save_registry(&path, &reg).unwrap();
@@ -450,9 +522,13 @@ mod tests {
     #[test]
     fn test_config_paths_respects_xdg_config_root() {
         let root = PathBuf::from("/tmp/custom-config");
-        let paths = ConfigPaths::from_config_root(root.clone());
-        assert_eq!(paths.registry_file, root.join("agy-auth").join("registry.json"));
+        let codex = PathBuf::from("/tmp/custom-codex");
+        let paths = ConfigPaths::from_roots(root.clone(), codex.clone());
+        assert_eq!(paths.registry_file, root.join("agent-auth").join("registry.json"));
         assert_eq!(paths.user_scope_file, root.join("antigravity").join("credential-user-scope"));
         assert_eq!(paths.desktop_singleton_lock, root.join("Antigravity").join("SingletonLock"));
+        assert_eq!(paths.codex_auth_file, codex.join("auth.json"));
+        assert_eq!(paths.codex_accounts_dir, codex.join("accounts"));
+        assert_eq!(paths.codex_sessions_dir, codex.join("sessions"));
     }
 }
