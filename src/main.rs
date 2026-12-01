@@ -234,7 +234,7 @@ fn print_status_block(
     now: DateTime<Utc>,
     opts: RenderOptions,
 ) {
-    print!("{}", render_section_header(title, report.total_saved, opts));
+    print!("{}", render_section_header(title, report.total_saved, now, opts));
     for w in &report.warnings {
         eprintln!("Warning ({provider_cmd}): {w}");
     }
@@ -402,7 +402,7 @@ fn run() -> Result<(), String> {
             }
 
             if active {
-                print!("{}", render_section_header("Antigravity (agy)", agy_state.accounts.len(), opts));
+                print!("{}", render_section_header("Antigravity Quota", agy_state.accounts.len(), now, opts));
                 if let Some((i, a)) = agy_state
                     .accounts
                     .iter()
@@ -417,7 +417,7 @@ fn run() -> Result<(), String> {
                 }
                 println!();
 
-                print!("{}", render_section_header("Codex (codex)", codex_state.accounts.len(), opts));
+                print!("{}", render_section_header("Codex Quota", codex_state.accounts.len(), now, opts));
                 if let Some((i, a)) = codex_state
                     .accounts
                     .iter()
@@ -435,7 +435,7 @@ fn run() -> Result<(), String> {
                     "{}",
                     render_provider_list(
                         &ProviderListView {
-                            provider_title: "Antigravity (agy)",
+                            provider_title: "Antigravity Quota",
                             provider_cmd: "agy",
                             accounts: &agy_state.accounts,
                             active_id: agy_state.active_id.as_deref(),
@@ -446,11 +446,12 @@ fn run() -> Result<(), String> {
                         opts,
                     )
                 );
+                println!();
                 print!(
                     "{}",
                     render_provider_list(
                         &ProviderListView {
-                            provider_title: "Codex (codex)",
+                            provider_title: "Codex Quota",
                             provider_cmd: "codex",
                             accounts: &codex_state.accounts,
                             active_id: codex_state.active_id.as_deref(),
@@ -461,7 +462,7 @@ fn run() -> Result<(), String> {
                         opts,
                     )
                 );
-                println!("Tip: 'agent-auth agy switch' · 'agent-auth codex switch' · 'agent-auth codex import'");
+                println!("\nTip: 'agent-auth agy switch' · 'agent-auth codex switch' · 'agent-auth codex import'");
             }
         }
 
@@ -484,8 +485,8 @@ fn run() -> Result<(), String> {
                     "codex": codex_status,
                 }))?;
             } else {
-                print_status_block("Antigravity (agy)", "agy", &agy_status, true, now, opts);
-                print_status_block("Codex (codex)", "codex", &codex_status, false, now, opts);
+                print_status_block("Antigravity Quota", "agy", &agy_status, true, now, opts);
+                print_status_block("Codex Quota", "codex", &codex_status, false, now, opts);
             }
         }
 
@@ -616,7 +617,7 @@ fn handle_agy(
                     "{}",
                     render_provider_list(
                         &ProviderListView {
-                            provider_title: "Antigravity (agy)",
+                            provider_title: "Antigravity Quota",
                             provider_cmd: "agy",
                             accounts: &state.accounts,
                             active_id: state.active_id.as_deref(),
@@ -812,7 +813,7 @@ fn handle_agy(
             if json {
                 print_json(&report)?;
             } else {
-                print_status_block("Antigravity (agy)", "agy", &report, true, now, opts);
+                print_status_block("Antigravity Quota", "agy", &report, true, now, opts);
             }
         }
 
@@ -926,7 +927,7 @@ fn handle_codex(
                     "{}",
                     render_provider_list(
                         &ProviderListView {
-                            provider_title: "Codex (codex)",
+                            provider_title: "Codex Quota",
                             provider_cmd: "codex",
                             accounts: &state.accounts,
                             active_id: state.active_id.as_deref(),
@@ -1118,7 +1119,7 @@ fn handle_codex(
             if json {
                 print_json(&report)?;
             } else {
-                print_status_block("Codex (codex)", "codex", &report, false, now, opts);
+                print_status_block("Codex Quota", "codex", &report, false, now, opts);
             }
         }
 

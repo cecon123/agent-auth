@@ -1,5 +1,6 @@
 use crate::store::{AccountRecord, QuotaBucket};
 use chrono::{DateTime, Local, Utc};
+use dialoguer::console::measure_text_width;
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Copy)]
@@ -7,15 +8,22 @@ pub struct RenderOptions {
     pub color: bool,
 }
 
+const CARD_WIDTH: usize = 84;
+const INNER_WIDTH: usize = CARD_WIDTH - 4; // "│ " + content + " │"
+const BAR_WIDTH: usize = 22;
+
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
+const GRAY: &str = "\x1b[90m";
 const RED: &str = "\x1b[31m";
+const BOLD_RED: &str = "\x1b[1;31m";
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
 const MAGENTA: &str = "\x1b[35m";
 const BOLD_GREEN: &str = "\x1b[1;32m";
+const BOLD_YELLOW: &str = "\x1b[1;33m";
 const BOLD_CYAN: &str = "\x1b[1;36m";
 
 fn paint(s: &str, code: &str, opts: RenderOptions) -> String {
@@ -36,18 +44,111 @@ fn pct_color(fraction: f64) -> &'static str {
     }
 }
 
+fn pct_text_color(fraction: f64) -> &'static str {
+    if fraction >= 0.50 {
+        GREEN
+    } else if fraction >= 0.20 {
+        YELLOW
+    } else {
+        BOLD_RED
+    }
+}
+
 pub fn render_progress_bar(fraction: f64, width: usize) -> String {
     let clamped = fraction.clamp(0.0, 1.0);
     let filled = (clamped * width as f64).round() as usize;
     let empty = width.saturating_sub(filled);
     let mut s = String::with_capacity(width * 3);
     for _ in 0..filled {
-        s.push('█');
+        s.push('━');
     }
     for _ in 0..empty {
-        s.push('░');
+        s.push('─');
     }
     s
+}
+
+fn render_colored_bar(fraction: f64, width: usize, opts: RenderOptions) -> String {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let filled = (clamped * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    let filled_str = "━".repeat(filled);
+    let empty_str = "─".repeat(empty);
+    if !opts.color {
+        return format!("{filled_str}{empty_str}");
+    }
+    let color = pct_color(clamped);
+    let mut out = String::new();
+    if filled > 0 {
+        out.push_str(&format!("{color}{filled_str}{RESET}"));
+    }
+    if empty > 0 {
+        out.push_str(&format!("{GRAY}{empty_str}{RESET}"));
+    }
+    out
+}
+
+fn truncate_to_width(s: &str, max_width: usize) -> String {
+    if measure_text_width(s) <= max_width {
+        return s.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let target = max_width - 1;
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let cw = measure_text_width(ch.encode_utf8(&mut buf));
+        if w + cw > target {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn box_top(opts: RenderOptions) -> String {
+    let line = format!("╭{}╮", "─".repeat(CARD_WIDTH - 2));
+    paint(&line, GRAY, opts)
+}
+
+fn box_mid(opts: RenderOptions) -> String {
+    let line = format!("├{}┤", "─".repeat(CARD_WIDTH - 2));
+    paint(&line, GRAY, opts)
+}
+
+fn box_bot(opts: RenderOptions) -> String {
+    let line = format!("╰{}╯", "─".repeat(CARD_WIDTH - 2));
+    paint(&line, GRAY, opts)
+}
+
+fn box_row(content: &str, opts: RenderOptions) -> String {
+    let w = measure_text_width(content);
+    let pad = INNER_WIDTH.saturating_sub(w);
+    let border = paint("│", GRAY, opts);
+    format!("{border} {content}{} {border}", " ".repeat(pad))
+}
+
+fn box_empty_row(opts: RenderOptions) -> String {
+    box_row("", opts)
+}
+
+fn box_split_row(left: &str, right: &str, opts: RenderOptions) -> String {
+    let lw = measure_text_width(left);
+    let rw = measure_text_width(right);
+    if rw == 0 {
+        return box_row(left, opts);
+    }
+    let gap = INNER_WIDTH.saturating_sub(lw + rw).max(1);
+    let content = format!("{left}{}{right}", " ".repeat(gap));
+    box_row(&content, opts)
 }
 
 pub fn format_reset(bucket: &QuotaBucket, now: DateTime<Utc>) -> String {
@@ -57,7 +158,7 @@ pub fn format_reset(bucket: &QuotaBucket, now: DateTime<Utc>) -> String {
     let Some(reset_time) = bucket.reset_time else {
         return match bucket.reset_in_seconds {
             Some(0) => "(ready)".into(),
-            Some(secs) if secs > 0 => format!("(resets in {})", format_duration_short(secs)),
+            Some(secs) if secs > 0 => format!("↻ {}", format_duration_short(secs)),
             _ => String::new(),
         };
     };
@@ -76,12 +177,9 @@ pub fn format_reset(bucket: &QuotaBucket, now: DateTime<Utc>) -> String {
         return "(reset elapsed)".into();
     }
 
-    if delta < 24 * 3600 {
-        format!("(resets in {})", format_duration_short(delta))
-    } else {
-        let local: DateTime<Local> = reset_time.with_timezone(&Local);
-        format!("({})", local.format("%b %d %H:%M"))
-    }
+    let rel = format_duration_short(delta);
+    let local: DateTime<Local> = reset_time.with_timezone(&Local);
+    format!("↻ {rel:<7} · {}", local.format("%d/%m %H:%M"))
 }
 
 fn format_duration_short(total_secs: i64) -> String {
@@ -113,41 +211,68 @@ fn format_age(fetched_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-fn format_bucket_inline(label: &str, bucket: &QuotaBucket, now: DateTime<Utc>, opts: RenderOptions) -> String {
-    let prefix = if label.is_empty() {
-        String::new()
-    } else {
-        format!("{} ", paint(label, DIM, opts))
-    };
+fn format_bucket_row(
+    label: &str,
+    bucket: &QuotaBucket,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+    has_elapsed: &mut bool,
+) -> String {
+    let lbl = paint(&format!("  {label:<8}"), DIM, opts);
+
     if bucket.disabled {
-        let status = paint("disabled", RED, opts);
-        return format!("{prefix}{status}");
+        let left = format!("{lbl}{}", paint("disabled", RED, opts));
+        return box_row(&left, opts);
     }
+
     let reset_raw = format_reset(bucket, now);
-    let reset_colored = if reset_raw == "(reset elapsed)" {
-        paint(&reset_raw, CYAN, opts)
-    } else {
-        paint(&reset_raw, DIM, opts)
+    if reset_raw == "(reset elapsed)" {
+        *has_elapsed = true;
+    }
+
+    let reset_styled = match reset_raw.as_str() {
+        "" | "(ready)" => String::new(),
+        "(reset elapsed)" => paint("↻ reset elapsed", CYAN, opts),
+        s => paint(s, GRAY, opts),
     };
 
-    if let Some(frac) = bucket.remaining_fraction {
+    let left = if let Some(frac) = bucket.remaining_fraction {
         let clamped = frac.clamp(0.0, 1.0);
-        let pct = (clamped * 100.0).round() as u32;
-        let bar = render_progress_bar(clamped, 10);
-        let color = pct_color(clamped);
-        let bar_pct = paint(&format!("{bar} {pct:>3}%"), color, opts);
-        let reset_padded = format!("{reset_raw:<18}");
-        let reset_styled = if reset_raw == "(reset elapsed)" {
-            paint(&reset_padded, CYAN, opts)
-        } else {
-            paint(&reset_padded, DIM, opts)
-        };
-        format!("{prefix}{bar_pct}  {reset_styled}")
+        let pct = clamped * 100.0;
+        let bar = render_colored_bar(clamped, BAR_WIDTH, opts);
+        let pct_str = paint(&format!("{pct:>5.1}% left"), pct_text_color(clamped), opts);
+        format!("{lbl}{bar}  {pct_str}")
     } else if let Some(amt) = bucket.remaining_amount {
         let val = paint(&format!("{amt:.0} left"), GREEN, opts);
-        format!("{prefix}{val}  {reset_colored}")
+        format!("{lbl}{val}")
     } else {
-        format!("{prefix}{}  {reset_colored}", paint("n/a", DIM, opts))
+        format!("{lbl}{}", paint("n/a", DIM, opts))
+    };
+
+    box_split_row(&left, &reset_styled, opts)
+}
+
+fn format_plan_badge(acc: &AccountRecord) -> Option<String> {
+    let base = acc
+        .plan_tier
+        .as_deref()
+        .or(acc.auth_method.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base = match base {
+        Some("apikey") => Some("API Key"),
+        other => other,
+    };
+    let ws = acc
+        .account_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (base, ws) {
+        (Some(b), Some(w)) => Some(format!("[{b} · {w}]")),
+        (Some(b), None) => Some(format!("[{b}]")),
+        (None, Some(w)) => Some(format!("[{w}]")),
+        (None, None) => None,
     }
 }
 
@@ -161,7 +286,10 @@ fn short_plan(acc: &AccountRecord) -> String {
                 trimmed.to_owned()
             }
         }
-        None => "-".into(),
+        None => match acc.auth_method.as_deref() {
+            Some("apikey") => "API Key".into(),
+            _ => "-".into(),
+        },
     };
     if let Some(ws) = acc.account_name.as_deref().filter(|s| !s.trim().is_empty()) {
         format!("{base} ({ws})")
@@ -181,11 +309,86 @@ fn compact_pct(acc: &AccountRecord, key: &str) -> String {
     }
 }
 
-pub fn render_section_header(title: &str, count: usize, opts: RenderOptions) -> String {
-    let label = format!("━━ {title} ({count} saved) ");
-    let pad = 74usize.saturating_sub(label.chars().count());
-    let line = format!("{label}{}", "━".repeat(pad));
-    format!("{}\n", paint(&line, BOLD_CYAN, opts))
+pub fn render_section_header(
+    title: &str,
+    count: usize,
+    now: DateTime<Utc>,
+    opts: RenderOptions,
+) -> String {
+    let star = paint("✦", BOLD_CYAN, opts);
+    let title_styled = paint(title, BOLD, opts);
+    let app_tag = paint(" · agent-auth", DIM, opts);
+    let left = format!("{star} {title_styled}{app_tag}");
+
+    let plural = if count == 1 { "account" } else { "accounts" };
+    let local: DateTime<Local> = now.with_timezone(&Local);
+    let right_raw = format!("{count} {plural} · {}", local.format("%H:%M:%S · %d/%m/%Y"));
+    let right = paint(&right_raw, DIM, opts);
+
+    let lw = measure_text_width(&left);
+    let rw = measure_text_width(&right);
+    let gap = CARD_WIDTH.saturating_sub(lw + rw).max(2);
+    format!("{left}{}{right}\n", " ".repeat(gap))
+}
+
+fn render_card_header_row(
+    index_1based: usize,
+    acc: &AccountRecord,
+    is_active: bool,
+    opts: RenderOptions,
+) -> String {
+    let idx_raw = if index_1based == 0 {
+        "--".to_owned()
+    } else {
+        format!("#{index_1based:02}")
+    };
+
+    let mut right_parts: Vec<String> = Vec::new();
+    if let Some(badge) = format_plan_badge(acc) {
+        right_parts.push(paint(&badge, MAGENTA, opts));
+    }
+    if is_active {
+        right_parts.push(paint("★ active", BOLD_YELLOW, opts));
+    }
+    right_parts.push(paint(&idx_raw, GRAY, opts));
+    let right = right_parts.join("  ");
+    let rw = measure_text_width(&right);
+
+    let dot = if is_active {
+        paint("●", BOLD_GREEN, opts)
+    } else {
+        paint("○", GRAY, opts)
+    };
+
+    // Reserve at least 2 spaces between left identity and right metadata
+    let max_left_text = INNER_WIDTH.saturating_sub(rw + 2 + 2); // 2 for "● " + 2 gap
+    let left = if let Some(alias) = acc.alias.as_deref().filter(|s| !s.trim().is_empty()) {
+        let alias_w = measure_text_width(alias);
+        let email_budget = max_left_text.saturating_sub(alias_w + 2);
+        if email_budget >= 6 {
+            let email_disp = truncate_to_width(&acc.email, email_budget);
+            let alias_styled = paint(alias, BOLD_CYAN, opts);
+            let email_styled = if is_active {
+                paint(&email_disp, BOLD, opts)
+            } else {
+                paint(&email_disp, DIM, opts)
+            };
+            format!("{dot} {alias_styled}  {email_styled}")
+        } else {
+            let combined = truncate_to_width(&format!("{alias}  {}", acc.email), max_left_text);
+            format!("{dot} {}", paint(&combined, BOLD_CYAN, opts))
+        }
+    } else {
+        let email_disp = truncate_to_width(&acc.email, max_left_text);
+        let email_styled = if is_active {
+            paint(&email_disp, BOLD, opts)
+        } else {
+            email_disp
+        };
+        format!("{dot} {email_styled}")
+    };
+
+    box_split_row(&left, &right, opts)
 }
 
 pub fn render_account_card(
@@ -196,166 +399,146 @@ pub fn render_account_card(
     opts: RenderOptions,
 ) -> String {
     let mut out = String::new();
-
-    let idx_label = if index_1based == 0 {
-        "--".to_owned()
-    } else {
-        format!("{index_1based:02}")
-    };
-    let idx_str = paint(&idx_label, BOLD, opts);
-    let dot = if is_active {
-        paint("●", BOLD_GREEN, opts)
-    } else {
-        " ".into()
-    };
-    let alias_raw = acc.alias.as_deref().unwrap_or("-");
-    let alias_padded = format!("{alias_raw:<12}");
-    let alias_styled = if acc.alias.is_some() {
-        paint(&alias_padded, BOLD_CYAN, opts)
-    } else {
-        paint(&alias_padded, DIM, opts)
-    };
-    let email_padded = format!("{:<32}", acc.email);
-    let email_styled = if is_active {
-        paint(&email_padded, BOLD, opts)
-    } else {
-        email_padded
-    };
-    let tier_base = acc
-        .plan_tier
-        .as_deref()
-        .or(acc.auth_method.as_deref())
-        .unwrap_or("-");
-    let tier_full = if let Some(ws) = acc.account_name.as_deref().filter(|s| !s.trim().is_empty()) {
-        format!("{tier_base} ({ws})")
-    } else {
-        tier_base.to_owned()
-    };
-    let tier_styled = paint(&tier_full, MAGENTA, opts);
-    let active_badge = if is_active {
-        format!("  {}", paint("[active]", BOLD_GREEN, opts))
-    } else {
-        String::new()
-    };
-
-    let _ = writeln!(
-        out,
-        "  {idx_str}  {dot} {alias_styled} {email_styled} {tier_styled}{active_badge}"
-    );
+    let _ = writeln!(out, "{}", box_top(opts));
+    let _ = writeln!(out, "{}", render_card_header_row(index_1based, acc, is_active, opts));
+    let _ = writeln!(out, "{}", box_mid(opts));
 
     match &acc.quota {
         None => {
-            let msg = paint(
-                "Quota not fetched yet — run 'agy-auth refresh'",
-                DIM,
-                opts,
-            );
-            let _ = writeln!(out, "      {msg}");
+            if acc.auth_method.as_deref() == Some("apikey") {
+                let _ = writeln!(out, "{}", box_row(&paint("API Key", BOLD, opts), opts));
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    box_row(
+                        &paint("  Metered API key billing (no subscription quota)", DIM, opts),
+                        opts
+                    )
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    box_row(
+                        &paint("  Quota not fetched yet — run 'agent-auth refresh'", DIM, opts),
+                        opts
+                    )
+                );
+            }
         }
         Some(snapshot) => {
             let mut rendered_keys: Vec<&str> = Vec::new();
             let mut has_elapsed = false;
+            let mut group_count = 0usize;
+            let updated_tag = paint(&format!("updated {}", format_age(snapshot.fetched_at, now)), GRAY, opts);
 
-            // Group 1: Gemini
+            let mut write_group_header = |out: &mut String, title: &str| {
+                if group_count > 0 {
+                    let _ = writeln!(out, "{}", box_empty_row(opts));
+                }
+                let title_styled = paint(title, BOLD, opts);
+                if group_count == 0 {
+                    let _ = writeln!(out, "{}", box_split_row(&title_styled, &updated_tag, opts));
+                } else {
+                    let _ = writeln!(out, "{}", box_row(&title_styled, opts));
+                }
+                group_count += 1;
+            };
+
+            // Group 1: Gemini Models (Antigravity)
             let g5 = snapshot.buckets.get("gemini-5h");
             let gw = snapshot.buckets.get("gemini-weekly");
             if g5.is_some() || gw.is_some() {
                 rendered_keys.push("gemini-5h");
                 rendered_keys.push("gemini-weekly");
-                let left = g5
-                    .map(|b| {
-                        if format_reset(b, now) == "(reset elapsed)" {
-                            has_elapsed = true;
-                        }
-                        format_bucket_inline("5h", b, now, opts)
-                    })
-                    .unwrap_or_default();
-                let right = gw
-                    .map(|b| {
-                        if format_reset(b, now) == "(reset elapsed)" {
-                            has_elapsed = true;
-                        }
-                        format_bucket_inline("Weekly", b, now, opts)
-                    })
-                    .unwrap_or_default();
-                let grp = paint(&format!("{:<9}", "Gemini"), BOLD, opts);
-                let _ = writeln!(out, "      {grp} {left}  {right}");
+                write_group_header(&mut out, "Gemini Models");
+                if let Some(b) = g5 {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("5-hour", b, now, opts, &mut has_elapsed)
+                    );
+                }
+                if let Some(b) = gw {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("Weekly", b, now, opts, &mut has_elapsed)
+                    );
+                }
             }
 
-            // Group 2: 3P / Claude & GPT
+            // Group 2: Claude & GPT Models (Antigravity 3P)
             let t5 = snapshot.buckets.get("3p-5h");
             let tw = snapshot.buckets.get("3p-weekly");
             if t5.is_some() || tw.is_some() {
                 rendered_keys.push("3p-5h");
                 rendered_keys.push("3p-weekly");
-                let left = t5
-                    .map(|b| {
-                        if format_reset(b, now) == "(reset elapsed)" {
-                            has_elapsed = true;
-                        }
-                        format_bucket_inline("5h", b, now, opts)
-                    })
-                    .unwrap_or_default();
-                let right = tw
-                    .map(|b| {
-                        if format_reset(b, now) == "(reset elapsed)" {
-                            has_elapsed = true;
-                        }
-                        format_bucket_inline("Weekly", b, now, opts)
-                    })
-                    .unwrap_or_default();
-                let grp = paint(&format!("{:<9}", "3P/Other"), BOLD, opts);
-                let _ = writeln!(out, "      {grp} {left}  {right}");
+                write_group_header(&mut out, "Claude & GPT Models");
+                if let Some(b) = t5 {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("5-hour", b, now, opts, &mut has_elapsed)
+                    );
+                }
+                if let Some(b) = tw {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("Weekly", b, now, opts, &mut has_elapsed)
+                    );
+                }
             }
 
-            // Group 3: Codex (5h + Weekly)
+            // Group 3: Codex Usage (5-hour, Weekly, optional Review)
             let c5 = snapshot.buckets.get("codex-5h");
             let cw = snapshot.buckets.get("codex-weekly");
-            if c5.is_some() || cw.is_some() {
+            let cr = snapshot.buckets.get("codex-review");
+            if c5.is_some() || cw.is_some() || cr.is_some() {
                 rendered_keys.push("codex-5h");
                 rendered_keys.push("codex-weekly");
-                let left = c5
-                    .map(|b| {
-                        if format_reset(b, now) == "(reset elapsed)" {
-                            has_elapsed = true;
-                        }
-                        format_bucket_inline("5h", b, now, opts)
-                    })
-                    .unwrap_or_default();
-                let right = cw
-                    .map(|b| {
-                        if format_reset(b, now) == "(reset elapsed)" {
-                            has_elapsed = true;
-                        }
-                        format_bucket_inline("Weekly", b, now, opts)
-                    })
-                    .unwrap_or_default();
-                let grp = paint(&format!("{:<9}", "Codex"), BOLD, opts);
-                let _ = writeln!(out, "      {grp} {left}  {right}");
-            }
-
-            // Optional Codex Code Review bucket
-            if let Some(cr) = snapshot.buckets.get("codex-review") {
                 rendered_keys.push("codex-review");
-                if format_reset(cr, now) == "(reset elapsed)" {
-                    has_elapsed = true;
+                write_group_header(&mut out, "Codex Usage");
+                if let Some(b) = c5 {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("5-hour", b, now, opts, &mut has_elapsed)
+                    );
                 }
-                let grp = paint(&format!("{:<9}", "Review"), BOLD, opts);
-                let line = format_bucket_inline("Weekly", cr, now, opts);
-                let _ = writeln!(out, "      {grp} {line}");
+                if let Some(b) = cw {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("Weekly", b, now, opts, &mut has_elapsed)
+                    );
+                }
+                if let Some(b) = cr {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row("Review", b, now, opts, &mut has_elapsed)
+                    );
+                }
             }
 
             // Any extra / future buckets
-            for (key, bucket) in &snapshot.buckets {
-                if rendered_keys.contains(&key.as_str()) {
-                    continue;
+            let extra: Vec<(&String, &QuotaBucket)> = snapshot
+                .buckets
+                .iter()
+                .filter(|(k, _)| !rendered_keys.contains(&k.as_str()))
+                .collect();
+            if !extra.is_empty() {
+                write_group_header(&mut out, "Other Quotas");
+                for (key, bucket) in extra {
+                    let short_lbl = truncate_to_width(key, 8);
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        format_bucket_row(&short_lbl, bucket, now, opts, &mut has_elapsed)
+                    );
                 }
-                if format_reset(bucket, now) == "(reset elapsed)" {
-                    has_elapsed = true;
-                }
-                let grp = paint(&format!("{key:<18}"), BOLD, opts);
-                let line = format_bucket_inline("", bucket, now, opts);
-                let _ = writeln!(out, "      {grp} {line}");
             }
 
             // Codex reset credits summary if available
@@ -365,35 +548,62 @@ pub fn render_account_card(
                     .iter()
                     .filter(|c| c.status.eq_ignore_ascii_case("available"))
                     .collect();
-                let count = rc
-                    .available_count
-                    .unwrap_or(avail_cards.len() as i64);
+                let count = rc.available_count.unwrap_or(avail_cards.len() as i64);
                 if count > 0 {
-                    let next_exp = avail_cards
+                    if group_count > 0 {
+                        let _ = writeln!(out, "{}", box_empty_row(opts));
+                    }
+                    let plural = if count == 1 { "credit" } else { "credits" };
+                    let left = format!(
+                        "{}  {}",
+                        paint("Reset Credits", BOLD, opts),
+                        paint(&format!("✦ {count} {plural} available"), CYAN, opts)
+                    );
+                    let right = avail_cards
                         .iter()
                         .filter_map(|c| c.expires_at)
                         .min()
                         .map(|dt| {
                             let local: DateTime<Local> = dt.with_timezone(&Local);
-                            format!(" (next expires {})", local.format("%b %d"))
+                            paint(&format!("expires {}", local.format("%d/%m/%Y")), GRAY, opts)
                         })
                         .unwrap_or_default();
-                    let plural = if count == 1 { "credit" } else { "credits" };
-                    let lbl = paint(&format!("{:<9}", "Reset"), BOLD, opts);
-                    let val = paint(&format!("{count} {plural} available{next_exp}"), CYAN, opts);
-                    let _ = writeln!(out, "      {lbl} {val}");
+                    let _ = writeln!(out, "{}", box_split_row(&left, &right, opts));
+                    group_count += 1;
                 }
             }
 
-            let age = format_age(snapshot.fetched_at, now);
-            let mut footer = format!("Updated  {age}");
-            if has_elapsed {
-                footer.push_str(" · reset elapsed (run 'agent-auth refresh')");
+            if group_count == 0 {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    box_split_row(
+                        &paint("  No quota buckets reported", DIM, opts),
+                        &updated_tag,
+                        opts
+                    )
+                );
             }
-            let _ = writeln!(out, "      {}", paint(&footer, DIM, opts));
+
+            if has_elapsed {
+                let _ = writeln!(out, "{}", box_empty_row(opts));
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    box_row(
+                        &paint(
+                            "  ↻ Quota window elapsed — run 'agent-auth refresh' to update",
+                            CYAN,
+                            opts
+                        ),
+                        opts
+                    )
+                );
+            }
         }
     }
 
+    let _ = writeln!(out, "{}", box_bot(opts));
     out
 }
 
@@ -412,38 +622,57 @@ pub fn render_provider_list(
     opts: RenderOptions,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&render_section_header(view.provider_title, view.accounts.len(), opts));
-    out.push('\n');
+    out.push_str(&render_section_header(
+        view.provider_title,
+        view.accounts.len(),
+        now,
+        opts,
+    ));
 
     if let Some(email) = view.unsaved_active_email {
         let banner = format!(
-            "  Active session ({email}) is not saved yet. Run 'agent-auth {} save' to add it.",
+            "  ⚠ Active session ({email}) is not saved yet — run 'agent-auth {} save'",
             view.provider_cmd
         );
-        let _ = writeln!(out, "{}\n", paint(&banner, YELLOW, opts));
+        let _ = writeln!(out, "{}", paint(&banner, YELLOW, opts));
     }
 
     if view.accounts.is_empty() {
         let _ = writeln!(
             out,
-            "  No saved accounts yet. Run 'agent-auth {} save' or 'agent-auth {} login'.\n",
-            view.provider_cmd, view.provider_cmd
+            "{}",
+            box_top(opts)
         );
+        let _ = writeln!(
+            out,
+            "{}",
+            box_row(
+                &paint(
+                    &format!(
+                        "No saved accounts yet. Run 'agent-auth {} save' or 'agent-auth {} login'.",
+                        view.provider_cmd, view.provider_cmd
+                    ),
+                    DIM,
+                    opts
+                ),
+                opts
+            )
+        );
+        let _ = writeln!(out, "{}", box_bot(opts));
         return out;
     }
 
     for (i, acc) in view.accounts.iter().enumerate() {
         let is_active = view.active_id == Some(acc.id.as_str());
         out.push_str(&render_account_card(i + 1, acc, is_active, now, opts));
-        out.push('\n');
     }
 
     if view.show_tip {
         let tip = format!(
-            "Tip: 'agent-auth {} switch' to pick interactively · 'agent-auth {} next' to rotate",
-            view.provider_cmd, view.provider_cmd
+            "Tip: 'agent-auth {} switch' · 'agent-auth {} next' · 'agent-auth {} refresh'",
+            view.provider_cmd, view.provider_cmd, view.provider_cmd
         );
-        let _ = writeln!(out, "{}", paint(&tip, DIM, opts));
+        let _ = writeln!(out, "\n{}", paint(&tip, DIM, opts));
     }
     out
 }
@@ -457,7 +686,7 @@ pub fn render_account_list(
 ) -> String {
     render_provider_list(
         &ProviderListView {
-            provider_title: "Antigravity (agy)",
+            provider_title: "Antigravity Quota",
             provider_cmd: "agy",
             accounts,
             active_id,
@@ -470,8 +699,12 @@ pub fn render_account_list(
 }
 
 pub fn render_picker_item(index_1based: usize, acc: &AccountRecord, is_active: bool) -> String {
-    let dot = if is_active { "●" } else { " " };
-    let alias = acc.alias.as_deref().unwrap_or("-");
+    let dot = if is_active { "●" } else { "○" };
+    let identity = match acc.alias.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(al) => format!("{al} ({})", acc.email),
+        None => acc.email.clone(),
+    };
+    let identity_disp = truncate_to_width(&identity, 34);
     let plan = short_plan(acc);
     let is_codex = acc
         .quota
@@ -488,11 +721,11 @@ pub fn render_picker_item(index_1based: usize, acc: &AccountRecord, is_active: b
             .as_ref()
             .and_then(|q| q.reset_credits.as_ref())
             .and_then(|rc| rc.available_count)
-            .map(|n| format!(" │ Resets:{n}"))
+            .filter(|&n| n > 0)
+            .map(|n| format!(" │ ✦{n}"))
             .unwrap_or_default();
         format!(
-            "{index_1based:02} {dot} {alias:<10} {:<26} {plan:<12} │ 5h:{c5} W:{cw}{resets}",
-            acc.email
+            "#{index_1based:02} {dot} {identity_disp:<34} [{plan:<12}] │ 5h:{c5}  W:{cw}{resets}"
         )
     } else {
         let g5 = compact_pct(acc, "gemini-5h");
@@ -500,8 +733,7 @@ pub fn render_picker_item(index_1based: usize, acc: &AccountRecord, is_active: b
         let t5 = compact_pct(acc, "3p-5h");
         let tw = compact_pct(acc, "3p-weekly");
         format!(
-            "{index_1based:02} {dot} {alias:<10} {:<26} {plan:<10} │ Gem 5h:{g5} W:{gw} │ 3P 5h:{t5} W:{tw}",
-            acc.email
+            "#{index_1based:02} {dot} {identity_disp:<34} [{plan:<10}] │ Gem 5h:{g5} W:{gw} │ 3P 5h:{t5} W:{tw}"
         )
     }
 }
@@ -589,11 +821,11 @@ mod tests {
 
     #[test]
     fn test_progress_bar_boundaries() {
-        assert_eq!(render_progress_bar(0.0, 10), "░░░░░░░░░░");
-        assert_eq!(render_progress_bar(1.0, 10), "██████████");
-        assert_eq!(render_progress_bar(0.9059, 10), "█████████░");
-        assert_eq!(render_progress_bar(-0.5, 10), "░░░░░░░░░░");
-        assert_eq!(render_progress_bar(1.5, 10), "██████████");
+        assert_eq!(render_progress_bar(0.0, 10), "──────────");
+        assert_eq!(render_progress_bar(1.0, 10), "━━━━━━━━━━");
+        assert_eq!(render_progress_bar(0.9059, 10), "━━━━━━━━━─");
+        assert_eq!(render_progress_bar(-0.5, 10), "──────────");
+        assert_eq!(render_progress_bar(1.5, 10), "━━━━━━━━━━");
     }
 
     #[test]
@@ -616,7 +848,9 @@ mod tests {
             reset_in_seconds: Some(158 * 60),
             disabled: false,
         };
-        assert_eq!(format_reset(&soon, now), "(resets in 2h 38m)");
+        let soon_str = format_reset(&soon, now);
+        assert!(soon_str.starts_with("↻ 2h 38m"));
+        assert!(soon_str.contains("·"));
 
         let weekly = QuotaBucket {
             remaining_fraction: Some(0.88),
@@ -626,8 +860,8 @@ mod tests {
             disabled: false,
         };
         let weekly_str = format_reset(&weekly, now);
-        assert!(weekly_str.starts_with('(') && weekly_str.ends_with(')'));
-        assert!(!weekly_str.contains('-'));
+        assert!(weekly_str.starts_with("↻ 6d 0h"));
+        assert!(weekly_str.contains("·"));
 
         let elapsed = QuotaBucket {
             remaining_fraction: Some(0.0),
@@ -649,20 +883,31 @@ mod tests {
     }
 
     #[test]
-    fn test_render_account_card_includes_known_and_extra_buckets() {
+    fn test_render_account_card_has_exact_box_alignment() {
         let now = dt("2026-12-01T14:00:00Z");
         let acc = full_account(now);
-        let card = render_account_card(1, &acc, true, now, RenderOptions { color: false });
-        assert!(card.contains("01"));
-        assert!(card.contains("●"));
-        assert!(card.contains("personal"));
-        assert!(card.contains("alice@gmail.com"));
-        assert!(card.contains("Google AI Pro"));
-        assert!(card.contains("[active]"));
-        assert!(card.contains("Gemini"));
-        assert!(card.contains("3P/Other"));
-        assert!(card.contains("experimental-daily"));
-        assert!(card.contains("Updated"));
+        for color in [false, true] {
+            let card = render_account_card(1, &acc, true, now, RenderOptions { color });
+            for line in card.lines() {
+                assert_eq!(
+                    measure_text_width(line),
+                    CARD_WIDTH,
+                    "misaligned box line (color={color}): {line:?}"
+                );
+            }
+        }
+        let plain = render_account_card(1, &acc, true, now, RenderOptions { color: false });
+        assert!(plain.contains("#01"));
+        assert!(plain.contains("●"));
+        assert!(plain.contains("personal"));
+        assert!(plain.contains("alice@gmail.com"));
+        assert!(plain.contains("[Google AI Pro]"));
+        assert!(plain.contains("★ active"));
+        assert!(plain.contains("Gemini Models"));
+        assert!(plain.contains("Claude & GPT Models"));
+        assert!(plain.contains("Other Quotas"));
+        assert!(plain.contains("90.6% left"));
+        assert!(plain.contains("updated just now"));
     }
 
     #[test]
@@ -686,7 +931,8 @@ mod tests {
         let now = dt("2026-12-01T14:00:00Z");
         let acc = full_account(now);
         let card = render_account_card(0, &acc, true, now, RenderOptions { color: false });
-        assert!(card.starts_with("  --  ●"));
+        assert!(card.contains("-- │"));
+        assert!(!card.contains("#00"));
     }
 
     #[test]
@@ -695,7 +941,7 @@ mod tests {
         let acc = full_account(now);
         let line = render_picker_item(1, &acc, true);
         assert!(!line.contains('\n'));
-        assert!(line.contains("01"));
+        assert!(line.contains("#01"));
         assert!(line.contains("●"));
         assert!(line.contains("personal"));
         assert!(line.contains("alice@gmail.com"));
