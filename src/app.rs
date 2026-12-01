@@ -1,0 +1,1239 @@
+use crate::credential::{
+    TokenStatus, decode_bundle, encode_bundle, parse_credential, token_status,
+};
+use crate::desktop::{DesktopControl, RestartOutcome};
+use crate::quota::QuotaProber;
+use crate::secret::{
+    ACTIVE_LABEL, ACTIVE_SERVICE, ACTIVE_USERNAME, MANAGED_SERVICE, SecretStore,
+};
+use crate::store::{
+    AccountRecord, ConfigPaths, QuotaSnapshot, Registry, load_registry, read_user_scope,
+    resolve_selector, save_registry, validate_alias, write_user_scope,
+};
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListRefreshMode {
+    AutoStale60s,
+    Cached,
+    RefreshActive,
+    RefreshAll,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveResult {
+    pub account: AccountRecord,
+    pub row_number: usize,
+    pub updated_existing: bool,
+    pub quota_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListState {
+    pub accounts: Vec<AccountRecord>,
+    pub active_id: Option<String>,
+    pub unsaved_active_email: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SwitchResult {
+    pub account: AccountRecord,
+    pub row_number: usize,
+    pub already_active: bool,
+    pub auto_saved_previous: Option<String>,
+    pub desktop_running: bool,
+    pub desktop_restarted: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshSummary {
+    pub refreshed_emails: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoveResult {
+    pub removed_emails: Vec<String>,
+    pub removed_was_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusReport {
+    pub active_email: Option<String>,
+    pub active_account: Option<AccountRecord>,
+    pub active_row_number: Option<usize>,
+    pub active_managed: bool,
+    pub token_status: Option<TokenStatus>,
+    pub unsaved_quota: Option<QuotaSnapshot>,
+    pub unsaved_plan_tier: Option<String>,
+    pub total_saved: usize,
+    pub desktop_running: bool,
+    pub warnings: Vec<String>,
+}
+
+pub struct LoginPrep {
+    pub previous_active_raw: Option<String>,
+    pub previous_user_scope: Option<String>,
+    pub previous_account_id: Option<String>,
+    pub previous_refresh_hash: Option<String>,
+    pub auto_saved_email: Option<String>,
+    pub desktop_running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum LoginOutcome {
+    Added {
+        account: AccountRecord,
+        row_number: usize,
+        updated_existing: bool,
+        desktop_running: bool,
+        desktop_restarted: bool,
+        notes: Vec<String>,
+    },
+    RestoredPrevious {
+        email: Option<String>,
+    },
+    CancelledNoPrevious,
+    UnchangedAccount {
+        email: String,
+    },
+}
+
+pub struct App<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> {
+    pub paths: ConfigPaths,
+    pub secrets: &'a S,
+    pub desktop: &'a D,
+    pub prober: &'a Q,
+}
+
+fn managed_label(account_id: &str) -> String {
+    format!("agy-auth profile: {account_id}")
+}
+
+struct ActiveSessionGuard<'a, S: SecretStore> {
+    secrets: &'a S,
+    user_scope_path: &'a std::path::Path,
+    original_raw: Option<String>,
+    original_scope: Option<String>,
+}
+
+impl<'a, S: SecretStore> Drop for ActiveSessionGuard<'a, S> {
+    fn drop(&mut self) {
+        match &self.original_raw {
+            Some(raw) => {
+                let _ = self
+                    .secrets
+                    .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, raw);
+            }
+            None => {
+                let _ = self.secrets.delete(ACTIVE_SERVICE, ACTIVE_USERNAME);
+            }
+        }
+        let _ = write_user_scope(self.user_scope_path, self.original_scope.as_deref());
+    }
+}
+
+impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
+    pub fn new(paths: ConfigPaths, secrets: &'a S, desktop: &'a D, prober: &'a Q) -> Self {
+        Self {
+            paths,
+            secrets,
+            desktop,
+            prober,
+        }
+    }
+
+    fn read_active(&self) -> Result<Option<(String, Option<String>)>, String> {
+        let Some(raw) = self.secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME)? else {
+            return Ok(None);
+        };
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        let scope = read_user_scope(&self.paths.user_scope_file)?;
+        Ok(Some((raw, scope)))
+    }
+
+    fn upsert_credential_into_store(
+        &self,
+        reg: &mut Registry,
+        raw: &str,
+        scope: Option<&str>,
+        alias: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, bool), String> {
+        let parsed = parse_credential(raw);
+        let existing_idx = reg.accounts.iter().position(|a| a.id == parsed.account_id);
+
+        if let Some(al) = alias {
+            validate_alias(al, &reg.accounts, Some(&parsed.account_id))?;
+        }
+
+        let bundle = encode_bundle(raw, scope)?;
+        self.secrets.set(
+            MANAGED_SERVICE,
+            &parsed.account_id,
+            &managed_label(&parsed.account_id),
+            &bundle,
+        )?;
+
+        let email = parsed
+            .email
+            .clone()
+            .unwrap_or_else(|| parsed.account_id.clone());
+
+        if let Some(idx) = existing_idx {
+            let rec = &mut reg.accounts[idx];
+            rec.email = email;
+            if parsed.auth_method.is_some() {
+                rec.auth_method = parsed.auth_method;
+            }
+            if let Some(al) = alias {
+                rec.alias = Some(al.trim().to_owned());
+            }
+            rec.last_used_at = Some(now);
+            Ok((idx, true))
+        } else {
+            reg.accounts.push(AccountRecord {
+                id: parsed.account_id,
+                email,
+                alias: alias.map(|s| s.trim().to_owned()),
+                auth_method: parsed.auth_method,
+                plan_tier: None,
+                quota: None,
+                saved_at: now,
+                last_used_at: Some(now),
+            });
+            Ok((reg.accounts.len() - 1, false))
+        }
+    }
+
+    fn apply_probe_to_account(&self, rec: &mut AccountRecord) -> Option<String> {
+        match self.prober.probe_active() {
+            Ok(probe) => {
+                if let Some(tier) = probe.plan_tier {
+                    rec.plan_tier = Some(tier);
+                }
+                if let Some(em) = probe.email {
+                    if rec.email.starts_with("anon-") {
+                        rec.email = em;
+                    }
+                }
+                rec.quota = Some(probe.quota);
+                None
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    fn handle_desktop_after_change(
+        &self,
+        restart: bool,
+        notes: &mut Vec<String>,
+    ) -> Result<(bool, bool), String> {
+        let running = self.desktop.detect_pid().is_some();
+        if restart {
+            match self.desktop.restart_if_running()? {
+                RestartOutcome::Restarted(new_pid) => {
+                    notes.push(format!(
+                        "Restarted Antigravity Desktop cleanly (pid {new_pid})."
+                    ));
+                    Ok((true, true))
+                }
+                RestartOutcome::NotRunning => {
+                    notes.push("Antigravity Desktop is not running; skipping restart.".into());
+                    Ok((false, false))
+                }
+                RestartOutcome::TimedOut(pid) => {
+                    notes.push(format!(
+                        "Warning: Antigravity Desktop (pid {pid}) did not exit within 5s; please restart it manually."
+                    ));
+                    Ok((true, false))
+                }
+            }
+        } else {
+            if running {
+                notes.push(
+                    "Antigravity Desktop is running — restart it (or re-run with --restart) to apply the new account.".into(),
+                );
+            }
+            Ok((running, false))
+        }
+    }
+
+    pub fn save_current(
+        &self,
+        alias: Option<&str>,
+        fetch_quota: bool,
+        now: DateTime<Utc>,
+    ) -> Result<SaveResult, String> {
+        let (raw, scope) = self.read_active()?.ok_or_else(|| {
+            "No active Antigravity session found in OS keyring. Sign in via 'agy' or 'agy-auth login' first.".to_string()
+        })?;
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let (idx, updated_existing) =
+            self.upsert_credential_into_store(&mut reg, &raw, scope.as_deref(), alias, now)?;
+
+        let quota_warning = if fetch_quota {
+            self.apply_probe_to_account(&mut reg.accounts[idx])
+        } else {
+            None
+        };
+
+        save_registry(&self.paths.registry_file, &reg)?;
+        Ok(SaveResult {
+            account: reg.accounts[idx].clone(),
+            row_number: idx + 1,
+            updated_existing,
+            quota_warning,
+        })
+    }
+
+    pub fn list_state(
+        &self,
+        refresh_mode: ListRefreshMode,
+        force: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ListState, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let active = self.read_active()?;
+        let active_parsed = active.as_ref().map(|(raw, _)| parse_credential(raw));
+        let active_id = active_parsed.as_ref().map(|p| p.account_id.clone());
+
+        let mut warnings = Vec::new();
+        let active_idx = active_id
+            .as_ref()
+            .and_then(|aid| reg.accounts.iter().position(|a| &a.id == aid));
+
+        match refresh_mode {
+            ListRefreshMode::Cached => {}
+            ListRefreshMode::AutoStale60s => {
+                if let Some(idx) = active_idx {
+                    let is_stale = reg.accounts[idx]
+                        .quota
+                        .as_ref()
+                        .map(|q| now - q.fetched_at > Duration::seconds(60))
+                        .unwrap_or(true);
+                    if is_stale {
+                        if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                            warnings.push(w);
+                        } else {
+                            save_registry(&self.paths.registry_file, &reg)?;
+                        }
+                    }
+                }
+            }
+            ListRefreshMode::RefreshActive => {
+                if let Some(idx) = active_idx {
+                    if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                        warnings.push(w);
+                    } else {
+                        save_registry(&self.paths.registry_file, &reg)?;
+                    }
+                }
+            }
+            ListRefreshMode::RefreshAll => {
+                let summary = self.refresh(None, true, force, now)?;
+                warnings.extend(summary.warnings);
+                reg = load_registry(&self.paths.registry_file)?;
+            }
+        }
+
+        let unsaved_active_email = if active_idx.is_none() {
+            active_parsed.map(|p| p.email.unwrap_or(p.account_id))
+        } else {
+            None
+        };
+
+        Ok(ListState {
+            accounts: reg.accounts,
+            active_id,
+            unsaved_active_email,
+            warnings,
+        })
+    }
+
+    pub fn switch_to(
+        &self,
+        query: &str,
+        restart: bool,
+        refresh: bool,
+        now: DateTime<Utc>,
+    ) -> Result<SwitchResult, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let target_idx = resolve_selector(&reg.accounts, query)?;
+        let target_id = reg.accounts[target_idx].id.clone();
+        let target_email = reg.accounts[target_idx].email.clone();
+
+        // Read & validate target keyring bundle BEFORE mutating anything!
+        let target_bundle_raw = self
+            .secrets
+            .get(MANAGED_SERVICE, &target_id)?
+            .ok_or_else(|| {
+                format!(
+                    "Account '{target_email}' is missing from the OS keyring. Remove it with 'agy-auth remove {query}' or re-save it."
+                )
+            })?;
+        let target_bundle = decode_bundle(&target_bundle_raw)?;
+
+        let mut notes = Vec::new();
+        let mut auto_saved_previous = None;
+
+        if let Some((active_raw, active_scope)) = self.read_active()? {
+            let active_parsed = parse_credential(&active_raw);
+            if active_parsed.account_id == target_id {
+                // Still sync latest refreshed token into target's managed keyring entry
+                let synced = encode_bundle(&active_raw, active_scope.as_deref())?;
+                self.secrets.set(
+                    MANAGED_SERVICE,
+                    &target_id,
+                    &managed_label(&target_id),
+                    &synced,
+                )?;
+                if refresh {
+                    if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[target_idx]) {
+                        notes.push(format!("Quota refresh warning: {w}"));
+                    }
+                    save_registry(&self.paths.registry_file, &reg)?;
+                }
+                let (desktop_running, desktop_restarted) =
+                    self.handle_desktop_after_change(restart, &mut notes)?;
+                return Ok(SwitchResult {
+                    account: reg.accounts[target_idx].clone(),
+                    row_number: target_idx + 1,
+                    already_active: true,
+                    auto_saved_previous: None,
+                    desktop_running,
+                    desktop_restarted,
+                    notes,
+                });
+            }
+
+            // Preserve outgoing active account (sync refreshed token or auto-save if unmanaged)
+            if let Some(existing_idx) = reg
+                .accounts
+                .iter()
+                .position(|a| a.id == active_parsed.account_id)
+            {
+                let synced = encode_bundle(&active_raw, active_scope.as_deref())?;
+                self.secrets.set(
+                    MANAGED_SERVICE,
+                    &active_parsed.account_id,
+                    &managed_label(&active_parsed.account_id),
+                    &synced,
+                )?;
+                reg.accounts[existing_idx].last_used_at = Some(now);
+            } else {
+                let (saved_idx, _) = self.upsert_credential_into_store(
+                    &mut reg,
+                    &active_raw,
+                    active_scope.as_deref(),
+                    None,
+                    now,
+                )?;
+                let saved_email = reg.accounts[saved_idx].email.clone();
+                notes.push(format!(
+                    "Auto-saved previously unmanaged active account ({saved_email}) as row {:02}.",
+                    saved_idx + 1
+                ));
+                auto_saved_previous = Some(saved_email);
+            }
+        }
+
+        // Write target credential to active slot
+        self.secrets.set(
+            ACTIVE_SERVICE,
+            ACTIVE_USERNAME,
+            ACTIVE_LABEL,
+            &target_bundle.credential_raw,
+        )?;
+        write_user_scope(
+            &self.paths.user_scope_file,
+            target_bundle.user_scope.as_deref(),
+        )?;
+
+        reg.accounts[target_idx].last_used_at = Some(now);
+        if refresh {
+            if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[target_idx]) {
+                notes.push(format!("Quota refresh warning: {w}"));
+            }
+        }
+        save_registry(&self.paths.registry_file, &reg)?;
+
+        let (desktop_running, desktop_restarted) =
+            self.handle_desktop_after_change(restart, &mut notes)?;
+
+        Ok(SwitchResult {
+            account: reg.accounts[target_idx].clone(),
+            row_number: target_idx + 1,
+            already_active: false,
+            auto_saved_previous,
+            desktop_running,
+            desktop_restarted,
+            notes,
+        })
+    }
+
+    pub fn switch_next(
+        &self,
+        restart: bool,
+        refresh: bool,
+        now: DateTime<Utc>,
+    ) -> Result<SwitchResult, String> {
+        let reg = load_registry(&self.paths.registry_file)?;
+        if reg.accounts.is_empty() {
+            return Err("No saved accounts. Run 'agy-auth save' or 'agy-auth login' first.".into());
+        }
+        let next_idx = match self.read_active()? {
+            Some((raw, _)) => {
+                let active_id = parse_credential(&raw).account_id;
+                match reg.accounts.iter().position(|a| a.id == active_id) {
+                    Some(idx) => (idx + 1) % reg.accounts.len(),
+                    None => 0,
+                }
+            }
+            None => 0,
+        };
+        let row_query = (next_idx + 1).to_string();
+        self.switch_to(&row_query, restart, refresh, now)
+    }
+
+    pub fn refresh(
+        &self,
+        query: Option<&str>,
+        all: bool,
+        force: bool,
+        now: DateTime<Utc>,
+    ) -> Result<RefreshSummary, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        if reg.accounts.is_empty() {
+            return Err("No saved accounts to refresh. Run 'agy-auth save' or 'agy-auth login' first.".into());
+        }
+
+        let active = self.read_active()?;
+        let active_id = active
+            .as_ref()
+            .map(|(raw, _)| parse_credential(raw).account_id);
+
+        let target_indices: Vec<usize> = if all {
+            (0..reg.accounts.len()).collect()
+        } else if let Some(q) = query {
+            vec![resolve_selector(&reg.accounts, q)?]
+        } else {
+            let aid = active_id.as_deref().ok_or_else(|| {
+                "No active Antigravity session to refresh. Pass a selector or '--all'.".to_string()
+            })?;
+            let idx = reg
+                .accounts
+                .iter()
+                .position(|a| a.id == aid)
+                .ok_or_else(|| {
+                    "Active session is not saved yet. Run 'agy-auth save' first.".to_string()
+                })?;
+            vec![idx]
+        };
+
+        let needs_inactive_swap = target_indices
+            .iter()
+            .any(|&i| Some(reg.accounts[i].id.as_str()) != active_id.as_deref());
+
+        if needs_inactive_swap && self.desktop.detect_pid().is_some() && !force {
+            return Err(
+                "Antigravity Desktop is currently running; refreshing inactive accounts temporarily swaps the shared OS keyring. Close Desktop first or re-run with --force.".into()
+            );
+        }
+
+        let mut refreshed_emails = Vec::new();
+        let mut warnings = Vec::new();
+
+        // First probe active account directly if included (zero swap)
+        for &idx in &target_indices {
+            if Some(reg.accounts[idx].id.as_str()) == active_id.as_deref() {
+                if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                    warnings.push(format!("{}: {w}", reg.accounts[idx].email));
+                } else {
+                    refreshed_emails.push(reg.accounts[idx].email.clone());
+                }
+            }
+        }
+
+        // Probe inactive accounts under an RAII rollback guard
+        if needs_inactive_swap {
+            let (orig_raw, orig_scope) = match active {
+                Some((r, s)) => (Some(r), s),
+                None => (None, None),
+            };
+            let _guard = ActiveSessionGuard {
+                secrets: self.secrets,
+                user_scope_path: &self.paths.user_scope_file,
+                original_raw: orig_raw,
+                original_scope: orig_scope,
+            };
+
+            for &idx in &target_indices {
+                if Some(reg.accounts[idx].id.as_str()) == active_id.as_deref() {
+                    continue;
+                }
+                let acc_id = reg.accounts[idx].id.clone();
+                let acc_email = reg.accounts[idx].email.clone();
+                let bundle_raw = match self.secrets.get(MANAGED_SERVICE, &acc_id)? {
+                    Some(b) => b,
+                    None => {
+                        warnings.push(format!("{acc_email}: missing from OS keyring"));
+                        continue;
+                    }
+                };
+                let bundle = match decode_bundle(&bundle_raw) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        warnings.push(format!("{acc_email}: {e}"));
+                        continue;
+                    }
+                };
+
+                self.secrets.set(
+                    ACTIVE_SERVICE,
+                    ACTIVE_USERNAME,
+                    ACTIVE_LABEL,
+                    &bundle.credential_raw,
+                )?;
+                write_user_scope(&self.paths.user_scope_file, bundle.user_scope.as_deref())?;
+
+                if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                    warnings.push(format!("{acc_email}: {w}"));
+                } else {
+                    refreshed_emails.push(acc_email);
+                }
+
+                // Sync back any refreshed token `agy` may have written during the probe
+                if let Some((latest_raw, latest_scope)) = self.read_active()? {
+                    if parse_credential(&latest_raw).account_id == acc_id {
+                        let synced = encode_bundle(&latest_raw, latest_scope.as_deref())?;
+                        let _ = self.secrets.set(
+                            MANAGED_SERVICE,
+                            &acc_id,
+                            &managed_label(&acc_id),
+                            &synced,
+                        );
+                    }
+                }
+            }
+            // `_guard` drops here and restores original active credential + user_scope!
+        }
+
+        let _ = now;
+        save_registry(&self.paths.registry_file, &reg)?;
+        Ok(RefreshSummary {
+            refreshed_emails,
+            warnings,
+        })
+    }
+
+    pub fn remove(&self, queries: &[String], all: bool) -> Result<RemoveResult, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        if reg.accounts.is_empty() {
+            return Err("No saved accounts to remove.".into());
+        }
+
+        let active_id = self
+            .read_active()?
+            .map(|(raw, _)| parse_credential(&raw).account_id);
+
+        let indices: BTreeSet<usize> = if all {
+            (0..reg.accounts.len()).collect()
+        } else {
+            let mut set = BTreeSet::new();
+            for q in queries {
+                set.insert(resolve_selector(&reg.accounts, q)?);
+            }
+            set
+        };
+
+        let mut removed_emails = Vec::new();
+        let mut removed_was_active = false;
+
+        // Delete in descending index order so Vec::remove doesn't shift remaining indices
+        for &idx in indices.iter().rev() {
+            let acc = reg.accounts.remove(idx);
+            if active_id.as_deref() == Some(acc.id.as_str()) {
+                removed_was_active = true;
+            }
+            self.secrets.delete(MANAGED_SERVICE, &acc.id)?;
+            removed_emails.push(acc.email);
+        }
+        removed_emails.reverse();
+
+        save_registry(&self.paths.registry_file, &reg)?;
+        Ok(RemoveResult {
+            removed_emails,
+            removed_was_active,
+        })
+    }
+
+    pub fn set_alias(&self, query: &str, alias: &str) -> Result<AccountRecord, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let idx = resolve_selector(&reg.accounts, query)?;
+        let id = reg.accounts[idx].id.clone();
+        validate_alias(alias, &reg.accounts, Some(&id))?;
+        reg.accounts[idx].alias = Some(alias.trim().to_owned());
+        save_registry(&self.paths.registry_file, &reg)?;
+        Ok(reg.accounts[idx].clone())
+    }
+
+    pub fn clear_alias(&self, query: &str) -> Result<AccountRecord, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let idx = resolve_selector(&reg.accounts, query)?;
+        reg.accounts[idx].alias = None;
+        save_registry(&self.paths.registry_file, &reg)?;
+        Ok(reg.accounts[idx].clone())
+    }
+
+    pub fn status(&self, cached: bool, now: DateTime<Utc>) -> Result<StatusReport, String> {
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let desktop_running = self.desktop.detect_pid().is_some();
+        let mut warnings = Vec::new();
+
+        let Some((active_raw, _)) = self.read_active()? else {
+            return Ok(StatusReport {
+                active_email: None,
+                active_account: None,
+                active_row_number: None,
+                active_managed: false,
+                token_status: None,
+                unsaved_quota: None,
+                unsaved_plan_tier: None,
+                total_saved: reg.accounts.len(),
+                desktop_running,
+                warnings,
+            });
+        };
+
+        let parsed = parse_credential(&active_raw);
+        let t_status = token_status(&parsed, now);
+        let email = parsed.email.unwrap_or_else(|| parsed.account_id.clone());
+
+        if let Some(idx) = reg.accounts.iter().position(|a| a.id == parsed.account_id) {
+            if !cached {
+                let is_stale = reg.accounts[idx]
+                    .quota
+                    .as_ref()
+                    .map(|q| now - q.fetched_at > Duration::seconds(60))
+                    .unwrap_or(true);
+                if is_stale {
+                    if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                        warnings.push(w);
+                    } else {
+                        save_registry(&self.paths.registry_file, &reg)?;
+                    }
+                }
+            }
+            return Ok(StatusReport {
+                active_email: Some(reg.accounts[idx].email.clone()),
+                active_account: Some(reg.accounts[idx].clone()),
+                active_row_number: Some(idx + 1),
+                active_managed: true,
+                token_status: Some(t_status),
+                unsaved_quota: None,
+                unsaved_plan_tier: None,
+                total_saved: reg.accounts.len(),
+                desktop_running,
+                warnings,
+            });
+        }
+
+        let (unsaved_plan_tier, unsaved_quota) = if !cached {
+            match self.prober.probe_active() {
+                Ok(p) => (p.plan_tier, Some(p.quota)),
+                Err(w) => {
+                    warnings.push(w);
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(StatusReport {
+            active_email: Some(email),
+            active_account: None,
+            active_row_number: None,
+            active_managed: false,
+            token_status: Some(t_status),
+            unsaved_quota,
+            unsaved_plan_tier,
+            total_saved: reg.accounts.len(),
+            desktop_running,
+            warnings,
+        })
+    }
+
+    pub fn prepare_login(&self, now: DateTime<Utc>) -> Result<LoginPrep, String> {
+        let desktop_running = self.desktop.detect_pid().is_some();
+        let active = self.read_active()?;
+
+        let mut previous_active_raw = None;
+        let mut previous_user_scope = None;
+        let mut previous_account_id = None;
+        let mut previous_refresh_hash = None;
+        let mut auto_saved_email = None;
+
+        if let Some((raw, scope)) = active {
+            let parsed = parse_credential(&raw);
+            let mut reg = load_registry(&self.paths.registry_file)?;
+            let (idx, existed) =
+                self.upsert_credential_into_store(&mut reg, &raw, scope.as_deref(), None, now)?;
+            save_registry(&self.paths.registry_file, &reg)?;
+            if !existed {
+                auto_saved_email = Some(reg.accounts[idx].email.clone());
+            }
+            previous_account_id = Some(parsed.account_id);
+            previous_refresh_hash = parsed.refresh_token_hash;
+            previous_active_raw = Some(raw);
+            previous_user_scope = scope;
+        }
+
+        self.secrets.delete(ACTIVE_SERVICE, ACTIVE_USERNAME)?;
+        write_user_scope(&self.paths.user_scope_file, None)?;
+
+        Ok(LoginPrep {
+            previous_active_raw,
+            previous_user_scope,
+            previous_account_id,
+            previous_refresh_hash,
+            auto_saved_email,
+            desktop_running,
+        })
+    }
+
+    pub fn finish_login(
+        &self,
+        prep: LoginPrep,
+        alias: Option<&str>,
+        restart: bool,
+        fetch_quota: bool,
+        now: DateTime<Utc>,
+    ) -> Result<LoginOutcome, String> {
+        let Some((new_raw, new_scope)) = self.read_active()? else {
+            // Cancelled before completing login -> restore previous session
+            if let Some(prev_raw) = prep.previous_active_raw {
+                let prev_email = parse_credential(&prev_raw).email;
+                self.secrets
+                    .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &prev_raw)?;
+                write_user_scope(
+                    &self.paths.user_scope_file,
+                    prep.previous_user_scope.as_deref(),
+                )?;
+                return Ok(LoginOutcome::RestoredPrevious { email: prev_email });
+            }
+            return Ok(LoginOutcome::CancelledNoPrevious);
+        };
+
+        let parsed = parse_credential(&new_raw);
+        let same_account_and_refresh = prep.previous_account_id.as_deref()
+            == Some(parsed.account_id.as_str())
+            && prep.previous_refresh_hash.is_some()
+            && prep.previous_refresh_hash == parsed.refresh_token_hash;
+
+        if same_account_and_refresh {
+            // Desktop likely refreshed the old account in the background during an aborted login
+            let mut reg = load_registry(&self.paths.registry_file)?;
+            let (idx, _) = self.upsert_credential_into_store(
+                &mut reg,
+                &new_raw,
+                new_scope.as_deref(),
+                None, // Do NOT clobber existing alias!
+                now,
+            )?;
+            save_registry(&self.paths.registry_file, &reg)?;
+            return Ok(LoginOutcome::UnchangedAccount {
+                email: reg.accounts[idx].email.clone(),
+            });
+        }
+
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let (idx, updated_existing) = self.upsert_credential_into_store(
+            &mut reg,
+            &new_raw,
+            new_scope.as_deref(),
+            alias,
+            now,
+        )?;
+
+        let mut notes = Vec::new();
+        if fetch_quota {
+            if let Some(w) = self.apply_probe_to_account(&mut reg.accounts[idx]) {
+                notes.push(format!("Quota refresh warning: {w}"));
+            }
+        }
+        save_registry(&self.paths.registry_file, &reg)?;
+
+        let (desktop_running, desktop_restarted) =
+            self.handle_desktop_after_change(restart, &mut notes)?;
+
+        Ok(LoginOutcome::Added {
+            account: reg.accounts[idx].clone(),
+            row_number: idx + 1,
+            updated_existing,
+            desktop_running,
+            desktop_restarted,
+            notes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::ProbeResult;
+    use crate::secret::{ACTIVE_LABEL, ACTIVE_SERVICE, ACTIVE_USERNAME, MANAGED_SERVICE, MemorySecretStore};
+    use crate::store::{QuotaBucket, read_user_scope, write_user_scope};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct MockDesktop {
+        pid: Option<u32>,
+        restarts: AtomicUsize,
+    }
+
+    impl MockDesktop {
+        fn running() -> Self {
+            Self {
+                pid: Some(4242),
+                restarts: AtomicUsize::new(0),
+            }
+        }
+        fn stopped() -> Self {
+            Self {
+                pid: None,
+                restarts: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DesktopControl for MockDesktop {
+        fn detect_pid(&self) -> Option<u32> {
+            self.pid
+        }
+        fn restart_if_running(&self) -> Result<RestartOutcome, String> {
+            if self.pid.is_some() {
+                self.restarts.fetch_add(1, Ordering::SeqCst);
+                Ok(RestartOutcome::Restarted(9999))
+            } else {
+                Ok(RestartOutcome::NotRunning)
+            }
+        }
+    }
+
+    struct MockProber<'a> {
+        secrets: &'a MemorySecretStore,
+    }
+
+    impl<'a> QuotaProber for MockProber<'a> {
+        fn probe_active(&self) -> Result<ProbeResult, String> {
+            let raw = self
+                .secrets
+                .get(ACTIVE_SERVICE, ACTIVE_USERNAME)?
+                .ok_or_else(|| "no active".to_string())?;
+            let parsed = parse_credential(&raw);
+            let now = Utc::now();
+            let mut buckets = BTreeMap::new();
+            buckets.insert(
+                "gemini-5h".into(),
+                QuotaBucket {
+                    remaining_fraction: Some(0.85),
+                    remaining_amount: None,
+                    reset_time: Some(now + chrono::Duration::hours(2)),
+                    reset_in_seconds: Some(7200),
+                    disabled: false,
+                },
+            );
+            Ok(ProbeResult {
+                email: parsed.email,
+                plan_tier: Some("Google AI Pro".into()),
+                quota: QuotaSnapshot {
+                    fetched_at: now,
+                    buckets,
+                },
+            })
+        }
+    }
+
+    fn cred_json(email: &str, access: &str, refresh: &str) -> String {
+        serde_json::json!({
+            "token": {
+                "access_token": access,
+                "token_type": "Bearer",
+                "refresh_token": refresh,
+                "expiry": "2026-12-01T23:00:00Z",
+                "expires_in": 3599
+            },
+            "auth_method": "oauth",
+            "id_token_email": email,
+            "writer_id": "w-1"
+        })
+        .to_string()
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T21:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn test_save_and_switch_preserves_refreshed_token() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice_v1 = cred_json("alice@gmail.com", "ya29.alice_v1", "1//rt_alice");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice_v1).unwrap();
+        write_user_scope(&paths.user_scope_file, Some("scope-alice")).unwrap();
+        app.save_current(Some("alice"), true, now()).unwrap();
+
+        let bob_v1 = cred_json("bob@gmail.com", "ya29.bob_v1", "1//rt_bob");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &bob_v1).unwrap();
+        write_user_scope(&paths.user_scope_file, Some("scope-bob")).unwrap();
+        app.save_current(Some("bob"), true, now()).unwrap();
+
+        // Simulate Antigravity refreshing Bob's access token while Bob is active
+        let bob_v2 = cred_json("bob@gmail.com", "ya29.bob_refreshed_v2", "1//rt_bob");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &bob_v2).unwrap();
+
+        // Switch to Alice -> should sync bob_v2 back to Bob's managed keyring entry!
+        let sw = app.switch_to("alice", false, false, now()).unwrap();
+        assert_eq!(sw.account.email, "alice@gmail.com");
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(alice_v1.as_str())
+        );
+        assert_eq!(read_user_scope(&paths.user_scope_file).unwrap().as_deref(), Some("scope-alice"));
+
+        // Switch back to Bob -> active keyring must have bob_v2!
+        app.switch_to("bob", false, false, now()).unwrap();
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(bob_v2.as_str())
+        );
+        assert_eq!(read_user_scope(&paths.user_scope_file).unwrap().as_deref(), Some("scope-bob"));
+    }
+
+    #[test]
+    fn test_switch_auto_saves_unmanaged_active_session() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        app.save_current(Some("alice"), false, now()).unwrap();
+
+        // Now user logged into Charlie directly in Desktop without running `save`
+        let charlie = cred_json("charlie@gmail.com", "ya29.c", "1//rt_c");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &charlie).unwrap();
+
+        let sw = app.switch_to("alice", false, false, now()).unwrap();
+        assert_eq!(sw.auto_saved_previous.as_deref(), Some("charlie@gmail.com"));
+
+        let list = app.list_state(ListRefreshMode::Cached, false, now()).unwrap();
+        assert_eq!(list.accounts.len(), 2);
+        assert!(list.accounts.iter().any(|a| a.email == "charlie@gmail.com"));
+    }
+
+    #[test]
+    fn test_switch_fails_cleanly_when_target_keyring_missing() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        write_user_scope(&paths.user_scope_file, Some("scope-a")).unwrap();
+        app.save_current(Some("alice"), false, now()).unwrap();
+
+        let bob = cred_json("bob@gmail.com", "ya29.b", "1//rt_b");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &bob).unwrap();
+        app.save_current(Some("bob"), false, now()).unwrap();
+
+        // Switch back to Alice, then externally delete Bob from keyring
+        app.switch_to("alice", false, false, now()).unwrap();
+        secrets.delete(MANAGED_SERVICE, "bob@gmail.com::oauth").unwrap();
+
+        let err = app.switch_to("bob", false, false, now()).unwrap_err();
+        assert!(err.contains("bob@gmail.com") || err.contains("keyring"));
+        // Alice must remain untouched!
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(alice.as_str())
+        );
+        assert_eq!(read_user_scope(&paths.user_scope_file).unwrap().as_deref(), Some("scope-a"));
+    }
+
+    #[test]
+    fn test_next_wraps_round_robin() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths, &secrets, &desktop, &prober);
+
+        for (em, al) in [("a@x.com", "a"), ("b@x.com", "b"), ("c@x.com", "c")] {
+            let c = cred_json(em, "ya29.x", &format!("rt_{al}"));
+            secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &c).unwrap();
+            app.save_current(Some(al), false, now()).unwrap();
+        }
+        // Currently active is c (03) -> next wraps to a (01) -> b (02) -> c (03)
+        assert_eq!(app.switch_next(false, false, now()).unwrap().account.email, "a@x.com");
+        assert_eq!(app.switch_next(false, false, now()).unwrap().account.email, "b@x.com");
+        assert_eq!(app.switch_next(false, false, now()).unwrap().account.email, "c@x.com");
+    }
+
+    #[test]
+    fn test_login_cancel_restores_previous_session() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        write_user_scope(&paths.user_scope_file, Some("scope-a")).unwrap();
+
+        let prep = app.prepare_login(now()).unwrap();
+        assert_eq!(secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap(), None);
+        assert!(!paths.user_scope_file.exists());
+
+        // User aborted without signing in
+        let outcome = app.finish_login(prep, Some("newacc"), false, false, now()).unwrap();
+        assert!(matches!(outcome, LoginOutcome::RestoredPrevious { .. }));
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(alice.as_str())
+        );
+        assert_eq!(read_user_scope(&paths.user_scope_file).unwrap().as_deref(), Some("scope-a"));
+    }
+
+    #[test]
+    fn test_login_detects_desktop_background_refresh_race() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::running();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice_v1 = cred_json("alice@gmail.com", "ya29.old", "1//rt_same");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice_v1).unwrap();
+        app.save_current(Some("personal"), false, now()).unwrap();
+
+        let prep = app.prepare_login(now()).unwrap();
+        // Desktop silently writes a refreshed access token for the SAME account + refresh_token
+        let alice_v2 = cred_json("alice@gmail.com", "ya29.refreshed", "1//rt_same");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice_v2).unwrap();
+
+        let outcome = app
+            .finish_login(prep, Some("wrong-new-alias"), false, false, now())
+            .unwrap();
+        assert!(matches!(outcome, LoginOutcome::UnchangedAccount { .. }));
+
+        // Original alias must NOT be clobbered!
+        let list = app.list_state(ListRefreshMode::Cached, false, now()).unwrap();
+        assert_eq!(list.accounts[0].alias.as_deref(), Some("personal"));
+    }
+
+    #[test]
+    fn test_refresh_all_refuses_inactive_when_desktop_running_without_force() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::running();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths, &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        app.save_current(Some("alice"), false, now()).unwrap();
+
+        let bob = cred_json("bob@gmail.com", "ya29.b", "1//rt_b");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &bob).unwrap();
+        app.save_current(Some("bob"), false, now()).unwrap();
+
+        // Bob is active; Alice is inactive -> without --force must refuse
+        let err = app.refresh(None, true, false, now()).unwrap_err();
+        assert!(err.contains("Desktop") && err.contains("--force"));
+
+        // With --force -> refreshes both AND restores Bob as active!
+        let summary = app.refresh(None, true, true, now()).unwrap();
+        assert_eq!(summary.refreshed_emails.len(), 2);
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(bob.as_str())
+        );
+    }
+
+    #[test]
+    fn test_remove_does_not_clear_active_session() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths, &secrets, &desktop, &prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+        app.save_current(Some("alice"), false, now()).unwrap();
+
+        let res = app.remove(&["alice".into()], false).unwrap();
+        assert!(res.removed_was_active);
+        assert_eq!(res.removed_emails, vec!["alice@gmail.com"]);
+        assert_eq!(secrets.get(MANAGED_SERVICE, "alice@gmail.com::oauth").unwrap(), None);
+        // Active slot must stay untouched
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME).unwrap().as_deref(),
+            Some(alice.as_str())
+        );
+    }
+
+    #[test]
+    fn test_json_outputs_never_leak_tokens() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().to_path_buf());
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths, &secrets, &desktop, &prober);
+
+        let secret_at = "ya29.TOP_SECRET_ACCESS_TOKEN_999";
+        let secret_rt = "1//TOP_SECRET_REFRESH_TOKEN_888";
+        let alice = cred_json("alice@gmail.com", secret_at, secret_rt);
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice).unwrap();
+
+        let save_json = serde_json::to_string(&app.save_current(Some("alice"), true, now()).unwrap()).unwrap();
+        let list_json = serde_json::to_string(&app.list_state(ListRefreshMode::Cached, false, now()).unwrap()).unwrap();
+        let status_json = serde_json::to_string(&app.status(true, now()).unwrap()).unwrap();
+        let sw_json = serde_json::to_string(&app.switch_to("alice", false, false, now()).unwrap()).unwrap();
+
+        for payload in [save_json, list_json, status_json, sw_json] {
+            assert!(!payload.contains(secret_at), "JSON leaked access token");
+            assert!(!payload.contains(secret_rt), "JSON leaked refresh token");
+        }
+    }
+}
