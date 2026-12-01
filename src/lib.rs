@@ -1,5 +1,6 @@
 pub mod app;
 pub mod cli;
+pub mod codex;
 pub mod credential;
 pub mod desktop;
 pub mod quota;
