@@ -1,6 +1,6 @@
 [package]
 name = "agent-auth"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Fast, secure multi-account switcher and quota viewer for Antigravity (agy) and OpenAI Codex (codex)"
 

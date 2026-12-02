@@ -496,6 +496,7 @@ pub fn run_agy_headless_login(
         "agy",
         &[
             "acp",
+            "--disable-telemetry",
             "--gemini-dir",
             &gemini_str,
             "--app-data-dir",

@@ -500,6 +500,10 @@ fn apply_isolated_agy_env(cmd: &mut Command, tmp_home: &Path) {
 
     cmd.env("HOME", tmp_home);
     cmd.env("XDG_CONFIG_HOME", tmp_home.join(".config"));
+    #[cfg(target_os = "linux")]
+    {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-agent-auth-bus");
+    }
     #[cfg(windows)]
     {
         cmd.env("USERPROFILE", tmp_home);
@@ -527,19 +531,21 @@ fn run_command_with_timeout(
 
     let stdout_pipe = guard.0.stdout.take();
     let stderr_pipe = guard.0.stderr.take();
-    let h_out = std::thread::spawn(move || {
+    let (tx_out, rx_out) = std::sync::mpsc::channel::<String>();
+    let (tx_err, rx_err) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(mut r) = stdout_pipe {
             let _ = r.read_to_string(&mut s);
         }
-        s
+        let _ = tx_out.send(s);
     });
-    let h_err = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(mut r) = stderr_pipe {
             let _ = r.read_to_string(&mut s);
         }
-        s
+        let _ = tx_err.send(s);
     });
 
     let deadline = Instant::now() + timeout;
@@ -549,8 +555,6 @@ fn run_command_with_timeout(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     drop(guard);
-                    let _ = h_out.join();
-                    let _ = h_err.join();
                     return Err(format!(
                         "Timed out after {}s waiting for Antigravity quota from 'agy'",
                         timeout.as_secs()
@@ -562,8 +566,13 @@ fn run_command_with_timeout(
         }
     };
 
-    let stdout = h_out.join().unwrap_or_default();
-    let stderr = h_err.join().unwrap_or_default();
+    // Bounded wait so a detached grandchild inheriting stdio pipes cannot stall after `agy` exits
+    let stdout = rx_out
+        .recv_timeout(Duration::from_millis(300))
+        .unwrap_or_default();
+    let stderr = rx_err
+        .recv_timeout(Duration::from_millis(150))
+        .unwrap_or_default();
     Ok((exit_code, stdout, stderr))
 }
 
@@ -580,6 +589,7 @@ fn probe_acp_tier_isolated(
     let acp_str = acp_dir.to_string_lossy().to_string();
     let mut cmd = new_agy_std_command(&[
         "acp",
+        "--disable-telemetry",
         "--gemini-dir",
         &acp_str,
         "--app-data-dir",
@@ -604,7 +614,7 @@ fn probe_acp_tier_isolated(
         }
     });
 
-    let deadline = Instant::now() + timeout.min(Duration::from_secs(12));
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(6));
     let send = |stdin: &mut std::process::ChildStdin, msg: serde_json::Value| -> bool {
         writeln!(stdin, "{msg}").and_then(|_| stdin.flush()).is_ok()
     };
