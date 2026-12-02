@@ -1209,6 +1209,82 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         Ok(())
     }
 
+    pub fn validate_login_alias(&self, alias: Option<&str>) -> Result<(), String> {
+        if let Some(al) = alias {
+            let reg = load_registry(&self.paths.registry_file)?;
+            validate_alias(al, &reg.agy, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn complete_isolated_login(
+        &self,
+        new_cred_raw: &str,
+        plan_tier: Option<String>,
+        alias: Option<&str>,
+        restart: bool,
+        fetch_quota: bool,
+        now: DateTime<Utc>,
+    ) -> Result<LoginOutcome, String> {
+        let new_parsed = parse_credential(new_cred_raw);
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let mut notes = Vec::new();
+
+        // Preserve outgoing active account before activating the newly signed-in account
+        if let Some((prev_raw, prev_scope)) = self.read_active()? {
+            let prev_parsed = parse_credential(&prev_raw);
+            if prev_parsed.account_id != new_parsed.account_id {
+                let (prev_idx, existed) = self.upsert_credential_into_store(
+                    &mut reg,
+                    &prev_raw,
+                    prev_scope.as_deref(),
+                    None,
+                    now,
+                )?;
+                if !existed {
+                    notes.push(format!(
+                        "Auto-saved previous active Antigravity account ({}) as row {:02}.",
+                        reg.agy[prev_idx].email,
+                        prev_idx + 1
+                    ));
+                }
+            }
+        }
+
+        let (idx, updated_existing) =
+            self.upsert_credential_into_store(&mut reg, new_cred_raw, None, alias, now)?;
+        if let Some(tier) = plan_tier {
+            reg.agy[idx].plan_tier = Some(tier);
+        }
+        // Persist registry BEFORE probing quota or touching active keyring
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+
+        // Activate newly logged-in account in OS keyring
+        self.secrets
+            .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, new_cred_raw)?;
+        write_user_scope(&self.paths.user_scope_file, None)?;
+
+        if fetch_quota {
+            if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
+                notes.push(format!("Quota refresh note: {w}"));
+            } else {
+                save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+            }
+        }
+
+        let (desktop_running, desktop_restarted) =
+            self.handle_desktop_after_change(restart, &mut notes)?;
+
+        Ok(LoginOutcome::Added {
+            account: Box::new(reg.agy[idx].clone()),
+            row_number: idx + 1,
+            updated_existing,
+            desktop_running,
+            desktop_restarted,
+            notes,
+        })
+    }
+
     pub fn finish_login(
         &self,
         prep: LoginPrep,

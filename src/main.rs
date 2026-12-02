@@ -5,6 +5,10 @@ use agent_auth::cli::{
 use agent_auth::codex::UreqCodexApi;
 use agent_auth::codex_app::{CodexApp, CodexRefreshMode};
 use agent_auth::desktop::PlatformDesktopControl;
+use agent_auth::login::{
+    HeadlessLoginResult, run_agy_headless_login, run_agy_terminal_code_login,
+    run_codex_headless_login,
+};
 use agent_auth::quota::{AgyPtyProber, write_capture_atomic};
 use agent_auth::render::{
     ProviderListView, RenderOptions, Spinner, pick_account_interactive,
@@ -18,7 +22,7 @@ use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, Parser};
 use dialoguer::Confirm;
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn render_opts() -> RenderOptions {
@@ -324,6 +328,11 @@ fn run() -> Result<(), String> {
     let desktop = PlatformDesktopControl::new(paths.desktop_singleton_lock.clone());
     let prober = AgyPtyProber::default();
     let codex_api = UreqCodexApi::default();
+    let scratch_root = paths
+        .registry_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
     let agy = App::new(paths.clone(), &secrets, &desktop, &prober);
     let codex = CodexApp::new(paths, &secrets, &codex_api);
     let now = Utc::now();
@@ -539,8 +548,8 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Agy { command } => handle_agy(command, &agy, now, opts)?,
-        Commands::Codex { command } => handle_codex(command, &codex, now, opts)?,
+        Commands::Agy { command } => handle_agy(command, &agy, &scratch_root, now, opts)?,
+        Commands::Codex { command } => handle_codex(command, &codex, &scratch_root, now, opts)?,
         Commands::Completion { .. } | Commands::Update { .. } | Commands::Capture { .. } => {
             unreachable!()
         }
@@ -552,6 +561,7 @@ fn run() -> Result<(), String> {
 fn handle_agy(
     command: AgyCommands,
     app: &App<'_, agent_auth::secret::PlatformSecretStore, PlatformDesktopControl, AgyPtyProber>,
+    scratch_root: &Path,
     now: DateTime<Utc>,
     opts: RenderOptions,
 ) -> Result<(), String> {
@@ -661,29 +671,65 @@ fn handle_agy(
             restart,
             no_refresh,
         } => {
-            let prep = app.prepare_login(alias.as_deref(), now)?;
-            if let Some(em) = &prep.auto_saved_email {
-                println!("Auto-saved current active Antigravity account ({em}) before login.");
+            app.validate_login_alias(alias.as_deref())?;
+            let result = match run_agy_headless_login(scratch_root, opts)? {
+                HeadlessLoginResult::NoBrowser => {
+                    println!(
+                        "No local browser detected — switching to terminal authorization code flow:"
+                    );
+                    run_agy_terminal_code_login(scratch_root)?
+                }
+                other => other,
+            };
+
+            match result {
+                HeadlessLoginResult::Completed {
+                    credential_raw,
+                    plan_tier,
+                } => {
+                    let spinner = (!no_refresh)
+                        .then(|| Spinner::start("Saving Antigravity account and fetching quota..."));
+                    let outcome = app.complete_isolated_login(
+                        &credential_raw,
+                        plan_tier,
+                        alias.as_deref(),
+                        restart,
+                        !no_refresh,
+                        Utc::now(),
+                    )?;
+                    drop(spinner);
+                    print_login_outcome("agy", outcome);
+                }
+                HeadlessLoginResult::Cancelled | HeadlessLoginResult::NoBrowser => {
+                    println!("Antigravity login cancelled. Your active session was not modified.");
+                }
+                HeadlessLoginResult::FallbackInteractive => {
+                    let prep = app.prepare_login(alias.as_deref(), now)?;
+                    if let Some(em) = &prep.auto_saved_email {
+                        println!("Auto-saved current active Antigravity account ({em}) before login.");
+                    }
+                    if prep.desktop_running {
+                        eprintln!(
+                            "Note: Antigravity Desktop is running; it may refresh the previous account in the background unless closed (pass --restart to apply after login)."
+                        );
+                    }
+                    println!(
+                        "Opening 'agy' for sign-in. Complete login in your browser, then exit agy (/exit or Ctrl+D) to save."
+                    );
+                    let _ctrl_c = CtrlCGuard::new();
+                    if let Err(err) = run_interactive_cmd("agy", &[], "Antigravity CLI") {
+                        let _ = app.restore_login(&prep);
+                        return Err(err);
+                    }
+                    let spinner = (!no_refresh)
+                        .then(|| Spinner::start("Finalizing login and fetching quota..."));
+                    let outcome =
+                        app.finish_login(prep, alias.as_deref(), restart, !no_refresh, Utc::now())?;
+                    drop(spinner);
+                    drop(_ctrl_c);
+                    print_login_outcome("agy", outcome);
+                }
             }
-            if prep.desktop_running {
-                eprintln!(
-                    "Note: Antigravity Desktop is running; it may refresh the previous account in the background unless closed (pass --restart to apply after login)."
-                );
-            }
-            println!(
-                "Opening 'agy' for sign-in. Complete login in your browser, then exit agy (/exit or Ctrl+D) to save."
-            );
-            let _ctrl_c = CtrlCGuard::new();
-            if let Err(err) = run_interactive_cmd("agy", &[], "Antigravity CLI") {
-                let _ = app.restore_login(&prep);
-                return Err(err);
-            }
-            let spinner = (!no_refresh)
-                .then(|| Spinner::start("Finalizing login and fetching quota..."));
-            let outcome = app.finish_login(prep, alias.as_deref(), restart, !no_refresh, Utc::now())?;
-            drop(spinner);
-            drop(_ctrl_c);
-            print_login_outcome("agy", outcome);
         }
 
         AgyCommands::Switch {
@@ -846,6 +892,7 @@ fn handle_agy(
 fn handle_codex(
     command: CodexCommands,
     app: &CodexApp<'_, agent_auth::secret::PlatformSecretStore, UreqCodexApi>,
+    scratch_root: &Path,
     now: DateTime<Utc>,
     opts: RenderOptions,
 ) -> Result<(), String> {
@@ -955,26 +1002,26 @@ fn handle_codex(
             device_auth,
             no_refresh,
         } => {
-            let prep = app.prepare_login(alias.as_deref(), now)?;
-            if let Some(em) = &prep.auto_saved_email {
-                println!("Auto-saved current active Codex account ({em}) before login.");
+            app.validate_login_alias(alias.as_deref())?;
+            match run_codex_headless_login(scratch_root, device_auth, opts)? {
+                HeadlessLoginResult::Completed { credential_raw, .. } => {
+                    let spinner = (!no_refresh)
+                        .then(|| Spinner::start("Saving Codex account and fetching quota..."));
+                    let outcome = app.complete_isolated_login(
+                        &credential_raw,
+                        alias.as_deref(),
+                        !no_refresh,
+                        Utc::now(),
+                    )?;
+                    drop(spinner);
+                    print_login_outcome("codex", outcome);
+                }
+                HeadlessLoginResult::Cancelled
+                | HeadlessLoginResult::FallbackInteractive
+                | HeadlessLoginResult::NoBrowser => {
+                    println!("Codex login cancelled. Your active session was not modified.");
+                }
             }
-            let args: &[&str] = if device_auth {
-                &["login", "--device-auth"]
-            } else {
-                &["login"]
-            };
-            let _ctrl_c = CtrlCGuard::new();
-            if let Err(err) = run_interactive_cmd("codex", args, "Codex CLI") {
-                let _ = app.restore_login(&prep);
-                return Err(err);
-            }
-            let spinner = (!no_refresh)
-                .then(|| Spinner::start("Finalizing Codex login and fetching quota..."));
-            let outcome = app.finish_login(prep, alias.as_deref(), !no_refresh, Utc::now())?;
-            drop(spinner);
-            drop(_ctrl_c);
-            print_login_outcome("codex", outcome);
         }
 
         CodexCommands::Switch {

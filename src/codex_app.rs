@@ -421,6 +421,69 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         Ok(())
     }
 
+    pub fn validate_login_alias(&self, alias: Option<&str>) -> Result<(), String> {
+        if let Some(al) = alias {
+            let reg = load_registry(&self.paths.registry_file)?;
+            validate_alias(al, &reg.codex, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn complete_isolated_login(
+        &self,
+        new_auth_raw: &str,
+        alias: Option<&str>,
+        fetch_quota: bool,
+        now: DateTime<Utc>,
+    ) -> Result<LoginOutcome, String> {
+        // Validate the new auth JSON BEFORE touching active auth.json or registry
+        let new_parsed = parse_codex_auth(new_auth_raw)?;
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let mut notes = Vec::new();
+
+        // Preserve outgoing active account (sync refreshed token or auto-save if unmanaged)
+        if let Some(prev_raw) = self.read_active_raw()? {
+            if let Ok(prev_parsed) = parse_codex_auth(&prev_raw) {
+                if prev_parsed.account_id != new_parsed.account_id {
+                    let (prev_idx, existed) =
+                        self.upsert_into_store(&mut reg, &prev_raw, None, now)?;
+                    if !existed {
+                        notes.push(format!(
+                            "Auto-saved previous active Codex account ({}) as row {:02}.",
+                            reg.codex[prev_idx].email,
+                            prev_idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (idx, updated_existing) =
+            self.upsert_into_store(&mut reg, new_auth_raw, alias, now)?;
+        // Persist registry + activate ~/.codex/auth.json atomically before slow network quota fetch
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+        self.write_active_raw(Some(new_auth_raw))?;
+
+        if fetch_quota {
+            let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &[idx], now);
+            if !refreshed.is_empty() {
+                save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+            }
+            for w in warns {
+                notes.push(format!("Quota refresh note: {w}"));
+            }
+        }
+
+        Ok(LoginOutcome::Added {
+            account: Box::new(reg.codex[idx].clone()),
+            row_number: idx + 1,
+            updated_existing,
+            desktop_running: false,
+            desktop_restarted: false,
+            notes,
+        })
+    }
+
     pub fn list_state(
         &self,
         mode: CodexRefreshMode,
