@@ -117,6 +117,32 @@ impl ConfigPaths {
     }
 }
 
+pub fn resolve_t3_userdata_dir() -> Result<PathBuf, String> {
+    if let Ok(dir) = std::env::var("T3_USERDATA") {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return Ok(PathBuf::from(profile).join(".t3").join("userdata"));
+            }
+        }
+        Err("Could not determine T3 Code userdata directory (%USERPROFILE% is unset)".into())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return Ok(PathBuf::from(home).join(".t3").join("userdata"));
+            }
+        }
+        Err("Could not determine T3 Code userdata directory ($HOME is unset)".into())
+    }
+}
+
 fn resolve_codex_home() -> Result<PathBuf, String> {
     if let Ok(ch) = std::env::var("CODEX_HOME") {
         if !ch.trim().is_empty() {

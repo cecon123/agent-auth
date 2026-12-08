@@ -550,6 +550,81 @@ fn run() -> Result<(), String> {
 
         Commands::Agy { command } => handle_agy(command, &agy, &scratch_root, now, opts)?,
         Commands::Codex { command } => handle_codex(command, &codex, &scratch_root, now, opts)?,
+        Commands::Import {
+            path,
+            from_t3: _,
+            no_refresh,
+            json,
+        } => {
+            let spinner = (!json).then(|| {
+                Spinner::start(if no_refresh {
+                    "Importing accounts from T3 Code..."
+                } else {
+                    "Importing accounts from T3 Code & fetching quotas..."
+                })
+            });
+            let path_ref = path.as_deref();
+            let (agy_res, codex_res) = std::thread::scope(|s| {
+                let h_agy = s.spawn(|| agy.import_path(path_ref, true, None, !no_refresh, now));
+                let h_codex = s.spawn(|| codex.import_from_t3(path_ref, !no_refresh, now));
+                let a = h_agy
+                    .join()
+                    .unwrap_or_else(|_| Err("Antigravity T3 import worker panicked".into()));
+                let c = h_codex
+                    .join()
+                    .unwrap_or_else(|_| Err("Codex T3 import worker panicked".into()));
+                (a, c)
+            });
+            drop(spinner);
+
+            if json {
+                print_json(&serde_json::json!({
+                    "agy": agy_res.as_ref().ok(),
+                    "agy_error": agy_res.as_ref().err(),
+                    "codex": codex_res.as_ref().ok(),
+                    "codex_error": codex_res.as_ref().err(),
+                }))?;
+                return Ok(());
+            }
+
+            if let (Err(e), Err(_)) = (&agy_res, &codex_res) {
+                return Err(e.clone());
+            }
+            match agy_res {
+                Ok(r) => {
+                    println!(
+                        "Antigravity (T3 Code): {} imported, {} updated, {} skipped.",
+                        r.imported.len(),
+                        r.updated.len(),
+                        r.skipped.len()
+                    );
+                    for s in r.skipped {
+                        eprintln!("Skipped (agy): {s}");
+                    }
+                    for w in r.warnings {
+                        eprintln!("Warning (agy): {w}");
+                    }
+                }
+                Err(e) => eprintln!("Note (agy): {e}"),
+            }
+            match codex_res {
+                Ok(r) => {
+                    println!(
+                        "Codex (T3 Code): {} imported, {} updated, {} skipped.",
+                        r.imported.len(),
+                        r.updated.len(),
+                        r.skipped.len()
+                    );
+                    for s in r.skipped {
+                        eprintln!("Skipped (codex): {s}");
+                    }
+                    for w in r.warnings {
+                        eprintln!("Warning (codex): {w}");
+                    }
+                }
+                Err(e) => eprintln!("Note (codex): {e}"),
+            }
+        }
         Commands::Completion { .. } | Commands::Update { .. } | Commands::Capture { .. } => {
             unreachable!()
         }
@@ -849,8 +924,28 @@ fn handle_agy(
             }
         }
 
-        AgyCommands::Import { path, alias, json } => {
-            let report = app.import_path(&path, alias.as_deref(), now)?;
+        AgyCommands::Import {
+            path,
+            from_t3,
+            alias,
+            no_refresh,
+            json,
+        } => {
+            let spinner = (!json).then(|| {
+                Spinner::start(if no_refresh {
+                    "Importing Antigravity account(s)..."
+                } else {
+                    "Importing Antigravity account(s) & fetching quotas..."
+                })
+            });
+            let report = app.import_path(
+                path.as_deref(),
+                from_t3,
+                alias.as_deref(),
+                !no_refresh,
+                now,
+            )?;
+            drop(spinner);
             if json {
                 print_json(&report)?;
             } else {
@@ -1142,13 +1237,18 @@ fn handle_codex(
 
         CodexCommands::Import {
             path,
+            from_t3,
             alias,
             no_refresh,
             json,
         } => {
             let spinner = (!json && !no_refresh)
                 .then(|| Spinner::start("Importing Codex account(s)..."));
-            let report = app.import_path(path.as_deref(), alias.as_deref(), !no_refresh, now)?;
+            let report = if from_t3 {
+                app.import_from_t3(path.as_deref(), !no_refresh, now)?
+            } else {
+                app.import_path(path.as_deref(), alias.as_deref(), !no_refresh, now)?
+            };
             drop(spinner);
             if json {
                 print_json(&report)?;

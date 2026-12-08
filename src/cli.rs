@@ -84,6 +84,21 @@ pub enum Commands {
         command: CodexCommands,
     },
 
+    /// Import saved accounts from T3 Code (~/.t3/userdata) into agent-auth
+    Import {
+        /// Optional path to T3 Code userdata directory (defaults to ~/.t3/userdata or $T3_USERDATA)
+        path: Option<PathBuf>,
+        /// Import accounts from T3 Code (default when using top-level `agent-auth import`)
+        #[arg(long)]
+        from_t3: bool,
+        /// Skip fetching live quota after import
+        #[arg(long)]
+        no_refresh: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Check for or install the latest release of agent-auth from GitHub Releases
     Update {
         /// Only check if a newer version is available without installing
@@ -198,11 +213,18 @@ pub enum AgyCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Import Antigravity credential JSON file(s) into the OS keyring
+    /// Import Antigravity credential JSON file(s) or T3 Code profiles into the OS keyring
     Import {
-        path: PathBuf,
+        /// Path to credential file, export dir, or T3 Code userdata dir (defaults to ~/.t3/userdata)
+        path: Option<PathBuf>,
+        /// Import all Antigravity profiles from T3 Code (~/.t3/userdata)
+        #[arg(long)]
+        from_t3: bool,
         #[arg(long)]
         alias: Option<String>,
+        /// Skip fetching live quota after import
+        #[arg(long)]
+        no_refresh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -304,6 +326,9 @@ pub enum CodexCommands {
     /// Import Codex auth JSON file(s) into the OS keyring (defaults to ~/.codex/accounts/ with alias migration)
     Import {
         path: Option<PathBuf>,
+        /// Import Codex profiles from T3 Code (~/.t3/userdata)
+        #[arg(long)]
+        from_t3: bool,
         #[arg(long)]
         alias: Option<String>,
         #[arg(long)]

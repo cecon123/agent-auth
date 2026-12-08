@@ -1,6 +1,6 @@
 use crate::app::{
     ExportReport, ImportReport, ListState, LoginOutcome, RefreshSummary, RemoveResult, SaveResult,
-    StatusReport, SwitchResult, prepare_export_dir, unique_export_stem,
+    StatusReport, SwitchResult, load_t3_instance_hash_map, prepare_export_dir, unique_export_stem,
 };
 use crate::codex::{
     CodexApi, ConsumeOutcome, codex_token_status, parse_codex_auth, scan_latest_rollout_quota,
@@ -9,7 +9,7 @@ use crate::codex::{
 use crate::secret::{MANAGED_SERVICE, Provider, SecretStore, managed_username};
 use crate::store::{
     AccountRecord, ConfigPaths, Registry, ResetCreditCard, atomic_write_private, load_registry,
-    resolve_selector, save_registry, save_registry_codex, validate_alias,
+    resolve_selector, resolve_t3_userdata_dir, save_registry, save_registry_codex, validate_alias,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -1016,6 +1016,137 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             desktop_restarted: false,
             notes,
         })
+    }
+
+    pub fn import_from_t3(
+        &self,
+        t3_root: Option<&Path>,
+        fetch_quota: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ImportReport, String> {
+        let root = match t3_root {
+            Some(p) => p.to_path_buf(),
+            None => resolve_t3_userdata_dir()?,
+        };
+        if !root.exists() {
+            return Err(format!(
+                "T3 Code userdata directory not found at {}. Pass a path or set T3_USERDATA.",
+                root.display()
+            ));
+        }
+
+        let providers_dir = if root.join("providers").join("codex").is_dir() {
+            Some(root.join("providers").join("codex"))
+        } else if root.file_name().and_then(|s| s.to_str()) == Some("codex")
+            && root
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                == Some("providers")
+        {
+            Some(root.clone())
+        } else {
+            None
+        };
+
+        let settings_path = if root.join("settings.json").is_file() {
+            root.join("settings.json")
+        } else {
+            root.parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("settings.json"))
+                .unwrap_or_else(|| root.join("settings.json"))
+        };
+        let hash_to_id = load_t3_instance_hash_map(&settings_path, "codex");
+
+        let mut sources: Vec<(PathBuf, Option<String>)> = Vec::new();
+        if let Some(pdir) = providers_dir {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&pdir)
+                .map_err(|e| format!("Failed to read {}: {e}", pdir.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            entries.sort();
+            for dir in entries {
+                let hash = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let alias = hash_to_id.get(hash).cloned();
+                for candidate in [
+                    dir.join("auth.json"),
+                    dir.join(".codex").join("auth.json"),
+                    dir.join("codex").join("auth.json"),
+                ] {
+                    if candidate.is_file() {
+                        sources.push((candidate, alias));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // T3 Code's default single Codex provider uses the active ~/.codex/auth.json directly.
+        if sources.is_empty() && self.paths.codex_auth_file.is_file() {
+            sources.push((self.paths.codex_auth_file.clone(), None));
+        }
+
+        let mut reg = load_registry(&self.paths.registry_file)?;
+        let mut report = ImportReport {
+            imported: Vec::new(),
+            updated: Vec::new(),
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut touched_indices = BTreeSet::new();
+
+        for (file, suggested_alias) in sources {
+            let raw = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    report.skipped.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
+            };
+            let parsed = match parse_codex_auth(&raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    report.skipped.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
+            };
+            let existing_has_alias = reg
+                .codex
+                .iter()
+                .find(|a| a.id == parsed.account_id)
+                .and_then(|a| a.alias.as_ref())
+                .is_some();
+            let applied_alias = if existing_has_alias {
+                None
+            } else {
+                suggested_alias
+                    .filter(|cand| validate_alias(cand, &reg.codex, Some(&parsed.account_id)).is_ok())
+            };
+
+            let (idx, existed) =
+                self.upsert_into_store(&mut reg, &raw, applied_alias.as_deref(), now)?;
+            touched_indices.insert(idx);
+            if existed {
+                report.updated.push(reg.codex[idx].email.clone());
+            } else {
+                report.imported.push(reg.codex[idx].email.clone());
+            }
+        }
+
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+        if fetch_quota && !touched_indices.is_empty() {
+            let idx_vec: Vec<usize> = touched_indices.into_iter().collect();
+            let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &idx_vec, now);
+            if !refreshed.is_empty() {
+                save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+            }
+            report.warnings.extend(warns);
+        }
+
+        Ok(report)
     }
 
     pub fn import_path(

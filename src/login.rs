@@ -435,7 +435,53 @@ pub fn run_codex_headless_login(
     }
 }
 
-fn apply_isolated_agy_login_env(cmd: &mut Command, scratch: &Path) {
+#[cfg(unix)]
+fn install_unix_url_capture_shim(scratch: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = scratch.join("bin");
+    fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("Failed to create login shim dir: {e}"))?;
+    let _ = fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700));
+
+    let url_file = scratch.join("oauth-url.txt");
+    let url_part = scratch.join("oauth-url.txt.part");
+    let sq = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" > {} && mv {} {}\n",
+        sq(&url_part),
+        sq(&url_part),
+        sq(&url_file)
+    );
+    let shim_path = bin_dir.join("xdg-open");
+    fs::write(&shim_path, script)
+        .map_err(|e| format!("Failed to write URL capture shim: {e}"))?;
+    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Failed to chmod URL capture shim: {e}"))?;
+    Ok((bin_dir, shim_path, url_file))
+}
+
+#[cfg(unix)]
+fn open_url_in_real_user_browser(url: &str) {
+    // Runs in `agent-auth`'s own pristine environment (real HOME, real XDG_CONFIG_HOME,
+    // real DBUS_SESSION_BUS_ADDRESS) so the user's actual running default browser opens a new tab.
+    let mut cmd = if let Some(browser) = std::env::var_os("BROWSER").filter(|v| !v.is_empty()) {
+        Command::new(browser)
+    } else {
+        Command::new("xdg-open")
+    };
+    let _ = cmd
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn apply_isolated_agy_login_env(
+    cmd: &mut Command,
+    scratch: &Path,
+    #[cfg(unix)] shim: Option<(&Path, &Path)>,
+) {
     const STRIP_EXACT: &[&str] = &[
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -453,6 +499,7 @@ fn apply_isolated_agy_login_env(cmd: &mut Command, scratch: &Path) {
     ];
 
     cmd.env_clear();
+    let mut existing_path: Option<std::ffi::OsString> = None;
     for (k, v) in std::env::vars_os() {
         let upper = k.to_string_lossy().to_uppercase();
         if STRIP_EXACT.contains(&upper.as_str())
@@ -460,6 +507,9 @@ fn apply_isolated_agy_login_env(cmd: &mut Command, scratch: &Path) {
             || upper.starts_with("AGY_")
         {
             continue;
+        }
+        if upper == "PATH" {
+            existing_path = Some(v.clone());
         }
         cmd.env(k, v);
     }
@@ -475,9 +525,21 @@ fn apply_isolated_agy_login_env(cmd: &mut Command, scratch: &Path) {
     #[cfg(target_os = "linux")]
     {
         // Prevent `agy acp` from reading or overwriting the user's live D-Bus Secret Service
-        // keyring while keeping browser launch (DISPLAY / WAYLAND_DISPLAY / xdg-open) intact.
+        // keyring while `agent-auth` intercepts the OAuth URL and opens it in the real browser.
         cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-agent-auth-bus");
     }
+    #[cfg(unix)]
+    if let Some((bin_dir, shim_path)) = shim {
+        let mut new_path = std::ffi::OsString::from(bin_dir.as_os_str());
+        if let Some(orig) = existing_path {
+            new_path.push(":");
+            new_path.push(orig);
+        }
+        cmd.env("PATH", new_path);
+        cmd.env("BROWSER", shim_path);
+    }
+    #[cfg(not(unix))]
+    let _ = existing_path;
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
 }
@@ -492,6 +554,10 @@ pub fn run_agy_headless_login(
         .map_err(|e| format!("Failed to create isolated agy login dir: {e}"))?;
     let gemini_str = gemini_dir.to_string_lossy().to_string();
 
+    #[cfg(unix)]
+    let (shim_bin_dir, shim_path, captured_url_file) =
+        install_unix_url_capture_shim(scratch.path())?;
+
     let mut cmd = build_cli_command(
         "agy",
         &[
@@ -503,6 +569,9 @@ pub fn run_agy_headless_login(
             "antigravity-acp",
         ],
     );
+    #[cfg(unix)]
+    apply_isolated_agy_login_env(&mut cmd, scratch.path(), Some((&shim_bin_dir, &shim_path)));
+    #[cfg(not(unix))]
     apply_isolated_agy_login_env(&mut cmd, scratch.path());
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -580,21 +649,6 @@ pub fn run_agy_headless_login(
     }
 
     // 2. Trigger Google browser OAuth directly via ACP `authenticate` (no TUI!)
-    let lines = vec![
-        "  Opening your browser for Google sign-in...".to_owned(),
-        "  Complete login in your browser — agent-auth will save automatically.".to_owned(),
-        format!(
-            "  {}",
-            paint(
-                "Press Ctrl+C to cancel (your current session & Desktop stay untouched).",
-                DIM,
-                opts
-            )
-        ),
-    ];
-    print_login_panel("Antigravity Login", &lines, opts);
-    let spinner = Spinner::start("Waiting for Google sign-in...");
-
     send(
         &mut stdin,
         serde_json::json!({
@@ -605,12 +659,62 @@ pub fn run_agy_headless_login(
         }),
     )?;
 
+    let auth_started = Instant::now();
+    let mut panel_shown = false;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut browser_opened = false;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut captured_url: Option<String> = None;
+    let mut spinner: Option<Spinner> = None;
+
     let auth_resp = loop {
         if cancel.is_cancelled() {
             drop(spinner);
             drop(guard);
             return Ok(HeadlessLoginResult::Cancelled);
         }
+
+        #[cfg(unix)]
+        if !browser_opened {
+            if let Ok(raw_url) = fs::read_to_string(&captured_url_file) {
+                let url = raw_url.trim().to_owned();
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    browser_opened = true;
+                    open_url_in_real_user_browser(&url);
+                    captured_url = Some(url);
+                    if panel_shown {
+                        drop(spinner);
+                        if let Some(u) = &captured_url {
+                            println!("  {} {}", paint("Fallback URL:", GRAY, opts), paint(u, DIM, opts));
+                        }
+                        spinner = Some(Spinner::start("Waiting for Google sign-in..."));
+                    }
+                }
+            }
+        }
+
+        if !panel_shown
+            && (browser_opened || auth_started.elapsed() >= Duration::from_millis(1200))
+        {
+            panel_shown = true;
+            let lines = vec![
+                "  Browser opened for Google sign-in. Complete login in your browser.".to_owned(),
+                format!(
+                    "  {}",
+                    paint(
+                        "agent-auth will save automatically · Ctrl+C cancels safely.",
+                        DIM,
+                        opts
+                    )
+                ),
+            ];
+            print_login_panel("Antigravity Login", &lines, opts);
+            if let Some(u) = &captured_url {
+                println!("  {} {}", paint("Fallback URL:", GRAY, opts), paint(u, DIM, opts));
+            }
+            spinner = Some(Spinner::start("Waiting for Google sign-in..."));
+        }
+
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
                 let trimmed = line.trim();
@@ -687,6 +791,9 @@ pub fn run_agy_terminal_code_login(scratch_parent: &Path) -> Result<HeadlessLogi
             "antigravity-acp",
         ],
     );
+    #[cfg(unix)]
+    apply_isolated_agy_login_env(&mut cmd, scratch.path(), None);
+    #[cfg(not(unix))]
     apply_isolated_agy_login_env(&mut cmd, scratch.path());
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())

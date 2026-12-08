@@ -9,12 +9,13 @@ use crate::secret::{
 };
 use crate::store::{
     AccountRecord, ConfigPaths, QuotaSnapshot, Registry, atomic_write_private, load_registry,
-    read_user_scope, resolve_selector, save_registry, save_registry_agy, validate_alias,
-    write_user_scope,
+    read_user_scope, resolve_selector, resolve_t3_userdata_dir, save_registry, save_registry_agy,
+    validate_alias, write_user_scope,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +250,126 @@ impl<'a, S: SecretStore> Drop for ActiveSessionGuard<'a, S> {
         }
         let _ = write_user_scope(self.user_scope_path, self.original_scope.as_deref());
     }
+}
+
+fn sha256_hex_str(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Reads T3 Code `settings.json` and maps `sha256(instanceId)` -> `instanceId` for `driver == driver_name`.
+pub fn load_t3_instance_hash_map(
+    settings_path: &Path,
+    driver_name: &str,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(settings_path) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return map;
+    };
+    let Some(instances) = val.get("providerInstances").and_then(|v| v.as_object()) else {
+        return map;
+    };
+    for (inst_id, cfg) in instances {
+        if cfg.get("driver").and_then(|d| d.as_str()) != Some(driver_name) {
+            continue;
+        }
+        if cfg.get("enabled").and_then(|e| e.as_bool()) == Some(false) {
+            continue;
+        }
+        map.insert(sha256_hex_str(inst_id), inst_id.clone());
+    }
+    map
+}
+
+fn find_t3_agy_token_in_profile_dir(profile_dir: &Path) -> Option<PathBuf> {
+    let primary = profile_dir
+        .join("antigravity-acp")
+        .join("antigravity-oauth-token");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let fallback = profile_dir
+        .join("usage-home")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn collect_t3_agy_sources(path: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
+    // Case 1: single T3 profile hash dir containing `antigravity-acp/antigravity-oauth-token`
+    if let Some(tok) = find_t3_agy_token_in_profile_dir(path) {
+        let dir_hash = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let settings = path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(|root| root.join("settings.json"));
+        let alias = settings
+            .as_deref()
+            .and_then(|sp| load_t3_instance_hash_map(sp, "antigravity").remove(dir_hash));
+        return Some(vec![(tok, alias)]);
+    }
+
+    // Case 2: T3 userdata root (`~/.t3/userdata`) OR `~/.t3/userdata/providers/antigravity`
+    let (providers_dir, settings_path) = if path.join("providers").join("antigravity").is_dir() {
+        (
+            path.join("providers").join("antigravity"),
+            path.join("settings.json"),
+        )
+    } else if path.file_name().and_then(|s| s.to_str()) == Some("antigravity")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some("providers")
+    {
+        let root = path
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new(""));
+        (path.to_path_buf(), root.join("settings.json"))
+    } else {
+        // Also detect arbitrary directory whose subdirs contain `antigravity-acp/antigravity-oauth-token`
+        let has_nested = std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .any(|e| e.path().is_dir() && find_t3_agy_token_in_profile_dir(&e.path()).is_some());
+        if !has_nested {
+            return None;
+        }
+        (path.to_path_buf(), path.join("settings.json"))
+    };
+
+    let hash_to_id = load_t3_instance_hash_map(&settings_path, "antigravity");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&providers_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+
+    let mut sources = Vec::new();
+    for dir in entries {
+        if let Some(tok) = find_t3_agy_token_in_profile_dir(&dir) {
+            let hash = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let suggested_alias = hash_to_id.get(hash).cloned();
+            sources.push((tok, suggested_alias));
+        }
+    }
+    Some(sources)
 }
 
 impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
@@ -1365,10 +1486,29 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
     pub fn import_path(
         &self,
-        path: &Path,
+        path: Option<&Path>,
+        from_t3: bool,
         alias: Option<&str>,
+        fetch_quota: bool,
         now: DateTime<Utc>,
     ) -> Result<ImportReport, String> {
+        let target_path = match path {
+            Some(p) => p.to_path_buf(),
+            None => resolve_t3_userdata_dir()?,
+        };
+        if !target_path.exists() {
+            if from_t3 || path.is_none() {
+                return Err(format!(
+                    "T3 Code userdata directory not found at {}. Pass a path or set T3_USERDATA.",
+                    target_path.display()
+                ));
+            }
+            return Err(format!(
+                "Import path does not exist: {}",
+                target_path.display()
+            ));
+        }
+
         let mut reg = load_registry(&self.paths.registry_file)?;
         let mut report = ImportReport {
             imported: Vec::new(),
@@ -1377,11 +1517,25 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             warnings: Vec::new(),
         };
 
-        let files: Vec<PathBuf> = if path.is_file() {
-            vec![path.to_path_buf()]
-        } else if path.is_dir() {
-            let mut list: Vec<PathBuf> = std::fs::read_dir(path)
-                .map_err(|e| format!("Failed to read directory {}: {e}", path.display()))?
+        let single_file = target_path.is_file();
+        let sources: Vec<(PathBuf, Option<String>)> = if single_file {
+            vec![(target_path.clone(), alias.map(ToOwned::to_owned))]
+        } else if let Some(t3_sources) = collect_t3_agy_sources(&target_path) {
+            if t3_sources.is_empty() {
+                return Err(format!(
+                    "No signed-in T3 Code Antigravity profiles found under {}.",
+                    target_path.display()
+                ));
+            }
+            t3_sources
+        } else if from_t3 {
+            return Err(format!(
+                "No T3 Code Antigravity profiles found under {}.",
+                target_path.display()
+            ));
+        } else {
+            let mut list: Vec<PathBuf> = std::fs::read_dir(&target_path)
+                .map_err(|e| format!("Failed to read directory {}: {e}", target_path.display()))?
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
@@ -1394,13 +1548,11 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 })
                 .collect();
             list.sort();
-            list
-        } else {
-            return Err(format!("Import path does not exist: {}", path.display()));
+            list.into_iter().map(|p| (p, None)).collect()
         };
 
-        let single_file = path.is_file();
-        for file in files {
+        let mut touched_indices = BTreeSet::new();
+        for (file, suggested_alias) in sources {
             let raw = match std::fs::read_to_string(&file) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1411,7 +1563,6 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             let (cred_raw, user_scope) = match decode_bundle(&raw) {
                 Ok(bundle) => (bundle.credential_raw, bundle.user_scope),
                 Err(_) => {
-                    // Accept raw Antigravity credential JSON too
                     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
                         report.skipped.push(format!("{}: invalid JSON", file.display()));
                         continue;
@@ -1426,14 +1577,38 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     (raw, None)
                 }
             };
-            let file_alias = if single_file { alias } else { None };
+
+            let parsed = parse_credential(&cred_raw);
+            let existing_has_alias = reg
+                .agy
+                .iter()
+                .find(|a| a.id == parsed.account_id)
+                .and_then(|a| a.alias.as_ref())
+                .is_some();
+
+            let applied_alias: Option<String> = if single_file {
+                alias.map(ToOwned::to_owned)
+            } else if existing_has_alias {
+                // Keep any custom alias the user already configured in agent-auth
+                None
+            } else if let Some(cand) = suggested_alias {
+                if validate_alias(&cand, &reg.agy, Some(&parsed.account_id)).is_ok() {
+                    Some(cand)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let (idx, existed) = self.upsert_credential_into_store(
                 &mut reg,
                 &cred_raw,
                 user_scope.as_deref(),
-                file_alias,
+                applied_alias.as_deref(),
                 now,
             )?;
+            touched_indices.insert(idx);
             if existed {
                 report.updated.push(reg.agy[idx].email.clone());
             } else {
@@ -1441,7 +1616,19 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             }
         }
 
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+
+        if fetch_quota && !touched_indices.is_empty() && self.prober.supports_isolated_parallel() {
+            let idx_vec: Vec<usize> = touched_indices.into_iter().collect();
+            let active = self.read_active().ok().flatten();
+            let (refreshed, warns) =
+                self.refresh_indices_isolated_parallel(&mut reg, &idx_vec, active.as_ref());
+            if !refreshed.is_empty() {
+                save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+            }
+            report.warnings.extend(warns);
+        }
+
         Ok(report)
     }
 
@@ -1968,5 +2155,86 @@ mod tests {
                 vec!["Gemini 4 Neon"]
             );
         }
+    }
+
+    #[test]
+    fn test_import_from_t3_userdata_maps_instance_aliases_and_preserves_existing() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().join("cfg"));
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        // Pre-save alice with custom alias "main" so we verify import does NOT overwrite it
+        let alice = cred_json("alice@gmail.com", "ya29.a_old", "1//rt_a");
+        secrets
+            .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &alice)
+            .unwrap();
+        app.save_current(Some("main"), false, now()).unwrap();
+
+        // Build mock T3 Code userdata directory with 2 mapped + 1 unmapped Antigravity profile
+        let t3_root = tmp.path().join("t3-userdata");
+        std::fs::create_dir_all(&t3_root).unwrap();
+        let settings = serde_json::json!({
+            "providerInstances": {
+                "antigravity": { "driver": "antigravity", "displayName": "Alice", "enabled": true },
+                "antigravity_2": { "driver": "antigravity", "displayName": "Bob", "enabled": true },
+                "codex": { "driver": "codex", "enabled": true }
+            }
+        });
+        std::fs::write(t3_root.join("settings.json"), settings.to_string()).unwrap();
+
+        let p1 = t3_root
+            .join("providers")
+            .join("antigravity")
+            .join(sha256_hex_str("antigravity"))
+            .join("antigravity-acp");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::write(
+            p1.join("antigravity-oauth-token"),
+            cred_json("alice@gmail.com", "ya29.a_fresh", "1//rt_a"),
+        )
+        .unwrap();
+
+        let p2 = t3_root
+            .join("providers")
+            .join("antigravity")
+            .join(sha256_hex_str("antigravity_2"))
+            .join("antigravity-acp");
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(
+            p2.join("antigravity-oauth-token"),
+            cred_json("bob@gmail.com", "ya29.b", "1//rt_b"),
+        )
+        .unwrap();
+
+        let p3 = t3_root
+            .join("providers")
+            .join("antigravity")
+            .join("deadbeef12345678")
+            .join("antigravity-acp");
+        std::fs::create_dir_all(&p3).unwrap();
+        std::fs::write(
+            p3.join("antigravity-oauth-token"),
+            cred_json("carol@gmail.com", "ya29.c", "1//rt_c"),
+        )
+        .unwrap();
+
+        let report = app
+            .import_path(Some(&t3_root), true, None, false, now())
+            .unwrap();
+        assert_eq!(report.updated.len(), 1);
+        assert_eq!(report.imported.len(), 2);
+        assert!(report.skipped.is_empty());
+
+        let reg = load_registry(&paths.registry_file).unwrap();
+        assert_eq!(reg.agy.len(), 3);
+        let alice_rec = reg.agy.iter().find(|a| a.email == "alice@gmail.com").unwrap();
+        assert_eq!(alice_rec.alias.as_deref(), Some("main"));
+        let bob_rec = reg.agy.iter().find(|a| a.email == "bob@gmail.com").unwrap();
+        assert_eq!(bob_rec.alias.as_deref(), Some("antigravity_2"));
+        let carol_rec = reg.agy.iter().find(|a| a.email == "carol@gmail.com").unwrap();
+        assert_eq!(carol_rec.alias, None);
     }
 }
