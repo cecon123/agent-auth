@@ -9,8 +9,8 @@ use crate::secret::{
 };
 use crate::store::{
     AccountRecord, ConfigPaths, QuotaSnapshot, Registry, atomic_write_private, load_registry,
-    read_user_scope, resolve_selector, resolve_t3_userdata_dir, save_registry, save_registry_agy,
-    validate_alias, write_user_scope,
+    merge_quota_updates_agy, read_user_scope, resolve_selector, resolve_t3_userdata_dir,
+    save_registry_agy, validate_alias, write_user_scope,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -484,21 +484,26 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 });
 
             if let Some((cred_raw, user_scope)) = cred_opt {
-                if let Ok(probe) = self.prober.probe_credential(&cred_raw, need_tier) {
-                    if let Some(updated_raw) = Self::apply_probe_result_to_record(rec, probe) {
-                        if parse_credential(&updated_raw).account_id == rec.id {
-                            if let Ok(bundle) = encode_bundle(&updated_raw, user_scope.as_deref()) {
-                                let _ = self.secrets.set(
-                                    MANAGED_SERVICE,
-                                    &agy_key(&rec.id),
-                                    &managed_label(&rec.id),
-                                    &bundle,
-                                );
+                return match self.prober.probe_credential(&cred_raw, need_tier) {
+                    Ok(probe) => {
+                        if let Some(updated_raw) = Self::apply_probe_result_to_record(rec, probe) {
+                            if parse_credential(&updated_raw).account_id == rec.id {
+                                if let Ok(bundle) =
+                                    encode_bundle(&updated_raw, user_scope.as_deref())
+                                {
+                                    let _ = self.secrets.set(
+                                        MANAGED_SERVICE,
+                                        &agy_key(&rec.id),
+                                        &managed_label(&rec.id),
+                                        &bundle,
+                                    );
+                                }
                             }
                         }
+                        None
                     }
-                    return None;
-                }
+                    Err(err) => Some(err),
+                };
             }
         }
 
@@ -718,12 +723,12 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         let (idx, updated_existing) =
             self.upsert_credential_into_store(&mut reg, &raw, scope.as_deref(), alias, now)?;
         // Persist registry immediately before running slow quota probe so keyring & registry stay in sync on Ctrl+C
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
 
         let quota_warning = if fetch_quota {
             let warn = self.apply_probe_to_account(&mut reg.agy[idx]);
             if warn.is_none() {
-                save_registry(&self.paths.registry_file, &reg)?;
+                merge_quota_updates_agy(&self.paths.registry_file, &reg.agy[idx..=idx])?;
             }
             warn
         } else {
@@ -777,7 +782,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                             active.as_ref(),
                         );
                         if !refreshed.is_empty() {
-                            save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                            merge_quota_updates_agy(&self.paths.registry_file, &reg.agy)?;
                         }
                         warnings.extend(warns);
                     }
@@ -791,7 +796,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                         if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                             warnings.push(w);
                         } else {
-                            save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                            merge_quota_updates_agy(&self.paths.registry_file, &reg.agy[idx..=idx])?;
                         }
                     }
                 }
@@ -805,21 +810,23 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                         active.as_ref(),
                     );
                     if !refreshed.is_empty() {
-                        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                        merge_quota_updates_agy(&self.paths.registry_file, &reg.agy)?;
                     }
                     warnings.extend(warns);
                 } else if let Some(idx) = active_idx {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
-                        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                        merge_quota_updates_agy(&self.paths.registry_file, &reg.agy[idx..=idx])?;
                     }
                 }
             }
             ListRefreshMode::RefreshAll => {
-                let summary = self.refresh(None, true, force, now)?;
-                warnings.extend(summary.warnings);
-                reg = load_registry(&self.paths.registry_file)?;
+                if !reg.agy.is_empty() {
+                    let summary = self.refresh(None, true, force, now)?;
+                    warnings.extend(summary.warnings);
+                    reg = load_registry(&self.paths.registry_file)?;
+                }
             }
         }
 
@@ -877,8 +884,12 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 if refresh {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[target_idx]) {
                         notes.push(format!("Quota refresh warning: {w}"));
+                    } else {
+                        merge_quota_updates_agy(
+                            &self.paths.registry_file,
+                            &reg.agy[target_idx..=target_idx],
+                        )?;
                     }
-                    save_registry(&self.paths.registry_file, &reg)?;
                 }
                 let (desktop_running, desktop_restarted) =
                     self.handle_desktop_after_change(restart, &mut notes)?;
@@ -937,12 +948,19 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         )?;
 
         reg.agy[target_idx].last_used_at = Some(now);
+        // Persist registry immediately after activating target (before slow quota probe)
+        // so an auto-saved unmanaged previous account is never orphaned on Ctrl+C.
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
         if refresh {
             if let Some(w) = self.apply_probe_to_account(&mut reg.agy[target_idx]) {
                 notes.push(format!("Quota refresh warning: {w}"));
+            } else {
+                merge_quota_updates_agy(
+                    &self.paths.registry_file,
+                    &reg.agy[target_idx..=target_idx],
+                )?;
             }
         }
-        save_registry(&self.paths.registry_file, &reg)?;
 
         let (desktop_running, desktop_restarted) =
             self.handle_desktop_after_change(restart, &mut notes)?;
@@ -1025,7 +1043,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             );
             let _ = now;
             if !refreshed_emails.is_empty() {
-                save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                merge_quota_updates_agy(&self.paths.registry_file, &reg.agy)?;
             }
             return Ok(RefreshSummary {
                 refreshed_emails,
@@ -1122,7 +1140,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         }
 
         let _ = now;
-        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+        merge_quota_updates_agy(&self.paths.registry_file, &reg.agy)?;
         Ok(RefreshSummary {
             refreshed_emails,
             warnings,
@@ -1149,6 +1167,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             set
         };
 
+        let mut removed_ids = Vec::new();
         let mut removed_emails = Vec::new();
         let mut removed_was_active = false;
 
@@ -1158,12 +1177,17 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             if active_id.as_deref() == Some(acc.id.as_str()) {
                 removed_was_active = true;
             }
-            self.secrets.delete(MANAGED_SERVICE, &agy_key(&acc.id))?;
+            removed_ids.push(acc.id);
             removed_emails.push(acc.email);
         }
         removed_emails.reverse();
 
-        save_registry(&self.paths.registry_file, &reg)?;
+        // Persist registry BEFORE deleting keyring entries so partial keyring failures
+        // never leave broken zombie records pointing at deleted secrets.
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+        for id in removed_ids {
+            self.secrets.delete(MANAGED_SERVICE, &agy_key(&id))?;
+        }
         Ok(RemoveResult {
             removed_emails,
             removed_was_active,
@@ -1176,7 +1200,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         let id = reg.agy[idx].id.clone();
         validate_alias(alias, &reg.agy, Some(&id))?;
         reg.agy[idx].alias = Some(alias.trim().to_owned());
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
         Ok(reg.agy[idx].clone())
     }
 
@@ -1184,7 +1208,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         let mut reg = load_registry(&self.paths.registry_file)?;
         let idx = resolve_selector(&reg.agy, query)?;
         reg.agy[idx].alias = None;
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
         Ok(reg.agy[idx].clone())
     }
 
@@ -1223,7 +1247,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                         warnings.push(w);
                     } else {
-                        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                        merge_quota_updates_agy(&self.paths.registry_file, &reg.agy[idx..=idx])?;
                     }
                 }
             }
@@ -1243,9 +1267,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
         let (unsaved_plan_tier, unsaved_quota) = if !cached {
             let probe_res = if self.prober.supports_isolated_parallel() {
-                self.prober
-                    .probe_credential(&active_raw, true)
-                    .or_else(|_| self.prober.probe_active())
+                self.prober.probe_credential(&active_raw, true)
             } else {
                 self.prober.probe_active()
             };
@@ -1295,7 +1317,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             let mut reg = load_registry(&self.paths.registry_file)?;
             let (idx, existed) =
                 self.upsert_credential_into_store(&mut reg, &raw, scope.as_deref(), None, now)?;
-            save_registry(&self.paths.registry_file, &reg)?;
+            save_registry_agy(&self.paths.registry_file, &reg.agy)?;
             if !existed {
                 auto_saved_email = Some(reg.agy[idx].email.clone());
             }
@@ -1389,7 +1411,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                 notes.push(format!("Quota refresh note: {w}"));
             } else {
-                save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                merge_quota_updates_agy(&self.paths.registry_file, &reg.agy[idx..=idx])?;
             }
         }
 
@@ -1445,7 +1467,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 None, // Do NOT clobber existing alias!
                 now,
             )?;
-            save_registry(&self.paths.registry_file, &reg)?;
+            save_registry_agy(&self.paths.registry_file, &reg.agy)?;
             return Ok(LoginOutcome::UnchangedAccount {
                 email: reg.agy[idx].email.clone(),
             });
@@ -1460,14 +1482,14 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             now,
         )?;
         // Persist registry immediately before running slow quota probe so keyring & registry stay in sync
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_agy(&self.paths.registry_file, &reg.agy)?;
 
         let mut notes = Vec::new();
         if fetch_quota {
             if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
                 notes.push(format!("Quota refresh warning: {w}"));
             } else {
-                save_registry(&self.paths.registry_file, &reg)?;
+                merge_quota_updates_agy(&self.paths.registry_file, &reg.agy[idx..=idx])?;
             }
         }
 
@@ -1528,7 +1550,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 ));
             }
             t3_sources
-        } else if from_t3 {
+        } else if from_t3 || path.is_none() {
             return Err(format!(
                 "No T3 Code Antigravity profiles found under {}.",
                 target_path.display()
@@ -1624,7 +1646,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             let (refreshed, warns) =
                 self.refresh_indices_isolated_parallel(&mut reg, &idx_vec, active.as_ref());
             if !refreshed.is_empty() {
-                save_registry_agy(&self.paths.registry_file, &reg.agy)?;
+                merge_quota_updates_agy(&self.paths.registry_file, &reg.agy)?;
             }
             report.warnings.extend(warns);
         }
@@ -2236,5 +2258,21 @@ mod tests {
         assert_eq!(bob_rec.alias.as_deref(), Some("antigravity_2"));
         let carol_rec = reg.agy.iter().find(|a| a.email == "carol@gmail.com").unwrap();
         assert_eq!(carol_rec.alias, None);
+    }
+
+    #[test]
+    fn test_list_refresh_all_with_zero_accounts_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().join("cfg"));
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths, &secrets, &desktop, &prober);
+
+        let state = app
+            .list_state(ListRefreshMode::RefreshAll, false, now())
+            .unwrap();
+        assert!(state.accounts.is_empty());
+        assert!(state.warnings.is_empty());
     }
 }

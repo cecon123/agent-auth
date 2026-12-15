@@ -224,11 +224,17 @@ pub fn run_update(
 
     let tag_name = match version {
         Some(tag) => {
-            if tag.starts_with('v') {
-                tag.to_owned()
-            } else {
-                format!("v{tag}")
+            let trimmed = tag.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return Err(format!("Invalid release version tag '{tag}'"));
             }
+            let core = trimmed.trim_start_matches(['v', 'V']);
+            format!("v{core}")
         }
         None => resolve_latest_release_tag()?,
     };

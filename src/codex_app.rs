@@ -9,7 +9,8 @@ use crate::codex::{
 use crate::secret::{MANAGED_SERVICE, Provider, SecretStore, managed_username};
 use crate::store::{
     AccountRecord, ConfigPaths, Registry, ResetCreditCard, atomic_write_private, load_registry,
-    resolve_selector, resolve_t3_userdata_dir, save_registry, save_registry_codex, validate_alias,
+    merge_quota_updates_codex, resolve_selector, resolve_t3_userdata_dir, save_registry_codex,
+    validate_alias,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -385,13 +386,13 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         })?;
         let mut reg = load_registry(&self.paths.registry_file)?;
         let (idx, updated_existing) = self.upsert_into_store(&mut reg, &raw, alias, now)?;
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
 
         let mut quota_warning = None;
         if fetch_quota {
             let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &[idx], now);
             if !refreshed.is_empty() {
-                save_registry(&self.paths.registry_file, &reg)?;
+                merge_quota_updates_codex(&self.paths.registry_file, &reg.codex[idx..=idx])?;
             }
             if let Some(w) = warns.into_iter().next() {
                 quota_warning = Some(w);
@@ -476,7 +477,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         if fetch_quota {
             let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &[idx], now);
             if !refreshed.is_empty() {
-                save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                merge_quota_updates_codex(&self.paths.registry_file, &reg.codex[idx..=idx])?;
             }
             for w in warns {
                 notes.push(format!("Quota refresh note: {w}"));
@@ -523,7 +524,10 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                                 reg.codex[idx].plan_tier = Some(t);
                             }
                             reg.codex[idx].quota = Some(fetched.quota);
-                            save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                            merge_quota_updates_codex(
+                                &self.paths.registry_file,
+                                &reg.codex[idx..=idx],
+                            )?;
                         }
                         Ok(None) => {}
                         Err(w) => warnings.push(w),
@@ -548,7 +552,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     let (refreshed, warns) =
                         self.refresh_indices_parallel(&mut reg, &stale_indices, now);
                     if !refreshed.is_empty() {
-                        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                        merge_quota_updates_codex(&self.paths.registry_file, &reg.codex)?;
                     }
                     warnings.extend(warns);
                 }
@@ -559,7 +563,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                     let (refreshed, warns) =
                         self.refresh_indices_parallel(&mut reg, &all_indices, now);
                     if !refreshed.is_empty() {
-                        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                        merge_quota_updates_codex(&self.paths.registry_file, &reg.codex)?;
                     }
                     warnings.extend(warns);
                 }
@@ -616,12 +620,17 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         &active_raw,
                     )?;
                     if refresh {
-                        let (_, warns) =
+                        let (refreshed, warns) =
                             self.refresh_indices_parallel(&mut reg, &[target_idx], now);
                         for w in warns {
                             notes.push(format!("Quota refresh warning: {w}"));
                         }
-                        save_registry(&self.paths.registry_file, &reg)?;
+                        if !refreshed.is_empty() {
+                            merge_quota_updates_codex(
+                                &self.paths.registry_file,
+                                &reg.codex[target_idx..=target_idx],
+                            )?;
+                        }
                     }
                     return Ok(SwitchResult {
                         account: reg.codex[target_idx].clone(),
@@ -661,13 +670,21 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
 
         self.write_active_raw(Some(&target_raw))?;
         reg.codex[target_idx].last_used_at = Some(now);
+        // Persist registry immediately after activating target (before slow API refresh)
+        // so an auto-saved unmanaged previous account is never orphaned on Ctrl+C.
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
         if refresh {
-            let (_, warns) = self.refresh_indices_parallel(&mut reg, &[target_idx], now);
+            let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &[target_idx], now);
             for w in warns {
                 notes.push(format!("Quota refresh warning: {w}"));
             }
+            if !refreshed.is_empty() {
+                merge_quota_updates_codex(
+                    &self.paths.registry_file,
+                    &reg.codex[target_idx..=target_idx],
+                )?;
+            }
         }
-        save_registry(&self.paths.registry_file, &reg)?;
         notes.push(
             "Restart running Codex CLI / Codex App / VS Code extension sessions for the new account to take effect.".into(),
         );
@@ -733,7 +750,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         reg.codex[idx].plan_tier = Some(t);
                     }
                     reg.codex[idx].quota = Some(fetched.quota);
-                    save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                    merge_quota_updates_codex(&self.paths.registry_file, &reg.codex[idx..=idx])?;
                     return Ok(RefreshSummary {
                         refreshed_emails: vec![reg.codex[idx].email.clone()],
                         warnings: Vec::new(),
@@ -760,7 +777,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         let (refreshed_emails, warnings) =
             self.refresh_indices_parallel(&mut reg, &target_indices, now);
         if !refreshed_emails.is_empty() {
-            save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+            merge_quota_updates_codex(&self.paths.registry_file, &reg.codex)?;
         }
         Ok(RefreshSummary {
             refreshed_emails,
@@ -788,6 +805,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             set
         };
 
+        let mut removed_ids = Vec::new();
         let mut removed_emails = Vec::new();
         let mut removed_was_active = false;
         for &idx in indices.iter().rev() {
@@ -795,11 +813,16 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             if active_id.as_deref() == Some(acc.id.as_str()) {
                 removed_was_active = true;
             }
-            self.secrets.delete(MANAGED_SERVICE, &codex_key(&acc.id))?;
+            removed_ids.push(acc.id);
             removed_emails.push(acc.email);
         }
         removed_emails.reverse();
-        save_registry(&self.paths.registry_file, &reg)?;
+        // Persist registry BEFORE deleting keyring entries so partial keyring failures
+        // never leave broken zombie records pointing at deleted secrets.
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+        for id in removed_ids {
+            self.secrets.delete(MANAGED_SERVICE, &codex_key(&id))?;
+        }
         Ok(RemoveResult {
             removed_emails,
             removed_was_active,
@@ -808,19 +831,25 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
 
     pub fn set_alias(&self, query: &str, alias: &str) -> Result<AccountRecord, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
+        if let Some(active_raw) = self.read_active_raw()? {
+            self.sync_active_if_managed(&reg, &active_raw);
+        }
         let idx = resolve_selector(&reg.codex, query)?;
         let id = reg.codex[idx].id.clone();
         validate_alias(alias, &reg.codex, Some(&id))?;
         reg.codex[idx].alias = Some(alias.trim().to_owned());
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
         Ok(reg.codex[idx].clone())
     }
 
     pub fn clear_alias(&self, query: &str) -> Result<AccountRecord, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
+        if let Some(active_raw) = self.read_active_raw()? {
+            self.sync_active_if_managed(&reg, &active_raw);
+        }
         let idx = resolve_selector(&reg.codex, query)?;
         reg.codex[idx].alias = None;
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
         Ok(reg.codex[idx].clone())
     }
 
@@ -856,29 +885,37 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             .unwrap_or_else(|| parsed.account_id.clone());
 
         if let Some(idx) = reg.codex.iter().position(|a| a.id == parsed.account_id) {
-            if local {
-                if let Ok(Some(fetched)) =
-                    scan_latest_rollout_quota(&self.paths.codex_sessions_dir, now)
-                {
-                    if let Some(t) = fetched.plan_tier {
-                        reg.codex[idx].plan_tier = Some(t);
+            if !cached {
+                if local {
+                    if let Ok(Some(fetched)) =
+                        scan_latest_rollout_quota(&self.paths.codex_sessions_dir, now)
+                    {
+                        if let Some(t) = fetched.plan_tier {
+                            reg.codex[idx].plan_tier = Some(t);
+                        }
+                        reg.codex[idx].quota = Some(fetched.quota);
+                        merge_quota_updates_codex(
+                            &self.paths.registry_file,
+                            &reg.codex[idx..=idx],
+                        )?;
                     }
-                    reg.codex[idx].quota = Some(fetched.quota);
-                    save_registry_codex(&self.paths.registry_file, &reg.codex)?;
-                }
-            } else if !cached {
-                let is_stale = reg.codex[idx]
-                    .quota
-                    .as_ref()
-                    .map(|q| now - q.fetched_at > Duration::seconds(60))
-                    .unwrap_or(true);
-                if is_stale {
-                    let (refreshed, warns) =
-                        self.refresh_indices_parallel(&mut reg, &[idx], now);
-                    if !refreshed.is_empty() {
-                        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                } else {
+                    let is_stale = reg.codex[idx]
+                        .quota
+                        .as_ref()
+                        .map(|q| now - q.fetched_at > Duration::seconds(60))
+                        .unwrap_or(true);
+                    if is_stale {
+                        let (refreshed, warns) =
+                            self.refresh_indices_parallel(&mut reg, &[idx], now);
+                        if !refreshed.is_empty() {
+                            merge_quota_updates_codex(
+                                &self.paths.registry_file,
+                                &reg.codex[idx..=idx],
+                            )?;
+                        }
+                        warnings.extend(warns);
                     }
-                    warnings.extend(warns);
                 }
             }
             return Ok(StatusReport {
@@ -896,17 +933,18 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         }
 
         let (mut plan_tier, mut quota) = (parsed.plan_tier.clone(), None);
-        if local {
-            if let Ok(Some(fetched)) =
-                scan_latest_rollout_quota(&self.paths.codex_sessions_dir, now)
-            {
-                if fetched.plan_tier.is_some() {
-                    plan_tier = fetched.plan_tier;
+        if !cached {
+            if local {
+                if let Ok(Some(fetched)) =
+                    scan_latest_rollout_quota(&self.paths.codex_sessions_dir, now)
+                {
+                    if fetched.plan_tier.is_some() {
+                        plan_tier = fetched.plan_tier;
+                    }
+                    quota = Some(fetched.quota);
                 }
-                quota = Some(fetched.quota);
-            }
-        } else if !cached {
-            if let (Some(at), Some(aid)) = (&parsed.access_token, &parsed.chatgpt_account_id) {
+            } else if let (Some(at), Some(aid)) = (&parsed.access_token, &parsed.chatgpt_account_id)
+            {
                 match self.api.fetch_usage(at, aid, now) {
                     Ok(fetched) => {
                         if fetched.plan_tier.is_some() {
@@ -952,7 +990,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             if let Ok(parsed) = parse_codex_auth(&raw) {
                 let mut reg = load_registry(&self.paths.registry_file)?;
                 let (idx, existed) = self.upsert_into_store(&mut reg, &raw, None, now)?;
-                save_registry(&self.paths.registry_file, &reg)?;
+                save_registry_codex(&self.paths.registry_file, &reg.codex)?;
                 if !existed {
                     auto_saved_email = Some(reg.codex[idx].email.clone());
                 }
@@ -996,7 +1034,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         if same_account_and_refresh {
             let mut reg = load_registry(&self.paths.registry_file)?;
             let (idx, _) = self.upsert_into_store(&mut reg, &new_raw, None, now)?;
-            save_registry(&self.paths.registry_file, &reg)?;
+            save_registry_codex(&self.paths.registry_file, &reg.codex)?;
             return Ok(LoginOutcome::UnchangedAccount {
                 email: reg.codex[idx].email.clone(),
             });
@@ -1004,13 +1042,13 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
 
         let mut reg = load_registry(&self.paths.registry_file)?;
         let (idx, updated_existing) = self.upsert_into_store(&mut reg, &new_raw, alias, now)?;
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
 
         let mut notes = Vec::new();
         if fetch_quota {
             let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &[idx], now);
             if !refreshed.is_empty() {
-                save_registry(&self.paths.registry_file, &reg)?;
+                merge_quota_updates_codex(&self.paths.registry_file, &reg.codex[idx..=idx])?;
             }
             for w in warns {
                 notes.push(format!("Quota refresh warning: {w}"));
@@ -1150,7 +1188,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             let idx_vec: Vec<usize> = touched_indices.into_iter().collect();
             let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &idx_vec, now);
             if !refreshed.is_empty() {
-                save_registry_codex(&self.paths.registry_file, &reg.codex)?;
+                merge_quota_updates_codex(&self.paths.registry_file, &reg.codex)?;
             }
             report.warnings.extend(warns);
         }
@@ -1269,13 +1307,13 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             }
         }
 
-        save_registry(&self.paths.registry_file, &reg)?;
+        save_registry_codex(&self.paths.registry_file, &reg.codex)?;
 
         if fetch_quota && !touched_indices.is_empty() {
             let idxs: Vec<usize> = touched_indices.into_iter().collect();
             let (refreshed, warns) = self.refresh_indices_parallel(&mut reg, &idxs, now);
             if !refreshed.is_empty() {
-                save_registry(&self.paths.registry_file, &reg)?;
+                merge_quota_updates_codex(&self.paths.registry_file, &reg.codex)?;
             }
             report.warnings.extend(warns);
         }
@@ -1318,6 +1356,9 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
         now: DateTime<Utc>,
     ) -> Result<CodexResetResult, String> {
         let mut reg = load_registry(&self.paths.registry_file)?;
+        if let Some(active_raw) = self.read_active_raw()? {
+            self.sync_active_if_managed(&reg, &active_raw);
+        }
         let idx = resolve_selector(&reg.codex, query)?;
         let acc_id = reg.codex[idx].id.clone();
         let acc_email = reg.codex[idx].email.clone();
@@ -1433,7 +1474,7 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                         }
                     }
                 }
-                save_registry(&self.paths.registry_file, &reg)?;
+                merge_quota_updates_codex(&self.paths.registry_file, &reg.codex[idx..=idx])?;
 
                 let rc = reg.codex[idx]
                     .quota

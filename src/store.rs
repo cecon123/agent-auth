@@ -282,7 +282,14 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn has_cached_quota(accounts: &[AccountRecord]) -> bool {
-    !accounts.is_empty() && accounts.iter().any(|a| a.quota.is_some())
+    if accounts.is_empty() {
+        return false;
+    }
+    let quota_capable: Vec<&AccountRecord> = accounts
+        .iter()
+        .filter(|a| a.auth_method.as_deref() != Some("apikey"))
+        .collect();
+    quota_capable.is_empty() || quota_capable.iter().any(|a| a.quota.is_some())
 }
 
 pub fn has_stale_accounts(
@@ -299,7 +306,10 @@ pub fn has_stale_accounts(
     })
 }
 
-pub struct BgRefreshLock(PathBuf);
+pub struct BgRefreshLock {
+    path: PathBuf,
+    token: String,
+}
 
 impl BgRefreshLock {
     /// Atomically acquires a per-target lockfile so concurrent background refreshes deduplicate.
@@ -307,6 +317,12 @@ impl BgRefreshLock {
     pub fn try_acquire(lock_dir: &Path, target: &str, stale_after_secs: u64) -> Option<Self> {
         let _ = fs::create_dir_all(lock_dir);
         let lock_path = lock_dir.join(format!(".bg-refresh-{target}.lock"));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("{}-{nanos}-{seq}", std::process::id());
         for attempt in 0..2 {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -317,8 +333,11 @@ impl BgRefreshLock {
             }
             match opts.open(&lock_path) {
                 Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Some(Self(lock_path));
+                    let _ = f.write_all(token.as_bytes());
+                    return Some(Self {
+                        path: lock_path,
+                        token,
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
                     let is_stale = fs::metadata(&lock_path)
@@ -342,7 +361,77 @@ impl BgRefreshLock {
 
 impl Drop for BgRefreshLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Only remove the lockfile if we still own it (protects reclaimed locks)
+        if fs::read_to_string(&self.path)
+            .map(|s| s.trim() == self.token)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct RegistryFileLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl RegistryFileLock {
+    fn acquire(registry_path: &Path) -> Option<Self> {
+        let parent = registry_path.parent().unwrap_or_else(|| Path::new("."));
+        let _ = fs::create_dir_all(parent);
+        let lock_path = parent.join(".registry.lock");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("{}-{nanos}-{seq}", std::process::id());
+
+        for _ in 0..80 {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = f.write_all(token.as_bytes());
+                    return Some(Self {
+                        path: lock_path,
+                        token,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let is_stale = fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                        .map(|age| age.as_secs() >= 10)
+                        .unwrap_or(false);
+                    if is_stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for RegistryFileLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path)
+            .map(|s| s.trim() == self.token)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -359,6 +448,7 @@ pub fn load_registry(path: &Path) -> Result<Registry, String> {
 
 pub fn save_registry(path: &Path, reg: &Registry) -> Result<(), String> {
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = RegistryFileLock::acquire(path);
     let json = serde_json::to_string_pretty(reg)
         .map_err(|e| format!("Failed to serialize registry: {e}"))?;
     atomic_write_private(path, format!("{json}\n").as_bytes())
@@ -366,6 +456,7 @@ pub fn save_registry(path: &Path, reg: &Registry) -> Result<(), String> {
 
 pub fn save_registry_agy(path: &Path, agy: &[AccountRecord]) -> Result<(), String> {
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = RegistryFileLock::acquire(path);
     let mut reg = load_registry(path)?;
     reg.agy = agy.to_vec();
     let json = serde_json::to_string_pretty(&reg)
@@ -375,8 +466,58 @@ pub fn save_registry_agy(path: &Path, agy: &[AccountRecord]) -> Result<(), Strin
 
 pub fn save_registry_codex(path: &Path, codex: &[AccountRecord]) -> Result<(), String> {
     let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = RegistryFileLock::acquire(path);
     let mut reg = load_registry(path)?;
     reg.codex = codex.to_vec();
+    let json = serde_json::to_string_pretty(&reg)
+        .map_err(|e| format!("Failed to serialize registry: {e}"))?;
+    atomic_write_private(path, format!("{json}\n").as_bytes())
+}
+
+fn merge_quota_slice(target: &mut [AccountRecord], updates: &[AccountRecord]) {
+    for upd in updates {
+        let Some(rec) = target.iter_mut().find(|r| r.id == upd.id) else {
+            continue;
+        };
+        if let Some(new_q) = &upd.quota {
+            let should_take = rec
+                .quota
+                .as_ref()
+                .map(|cur| new_q.fetched_at >= cur.fetched_at)
+                .unwrap_or(true);
+            if should_take {
+                rec.quota = Some(new_q.clone());
+            }
+        }
+        if let Some(tier) = &upd.plan_tier {
+            rec.plan_tier = Some(tier.clone());
+        }
+        if let Some(name) = &upd.account_name {
+            rec.account_name = Some(name.clone());
+        }
+        if rec.email.starts_with("anon-") && !upd.email.starts_with("anon-") {
+            rec.email = upd.email.clone();
+        }
+    }
+}
+
+/// Merges only refreshed quota/tier/workspace metadata by account ID into the latest registry
+/// so background/slow refreshes can never clobber concurrent `save`, `remove`, `alias`, or `switch`.
+pub fn merge_quota_updates_agy(path: &Path, updates: &[AccountRecord]) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = RegistryFileLock::acquire(path);
+    let mut reg = load_registry(path)?;
+    merge_quota_slice(&mut reg.agy, updates);
+    let json = serde_json::to_string_pretty(&reg)
+        .map_err(|e| format!("Failed to serialize registry: {e}"))?;
+    atomic_write_private(path, format!("{json}\n").as_bytes())
+}
+
+pub fn merge_quota_updates_codex(path: &Path, updates: &[AccountRecord]) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = RegistryFileLock::acquire(path);
+    let mut reg = load_registry(path)?;
+    merge_quota_slice(&mut reg.codex, updates);
     let json = serde_json::to_string_pretty(&reg)
         .map_err(|e| format!("Failed to serialize registry: {e}"))?;
     atomic_write_private(path, format!("{json}\n").as_bytes())
@@ -694,5 +835,55 @@ mod tests {
         a.quota.as_mut().unwrap().fetched_at = now - chrono::Duration::seconds(120);
         assert!(has_cached_quota(std::slice::from_ref(&a)));
         assert!(has_stale_accounts(std::slice::from_ref(&a), 60, now));
+
+        // API-key-only account never blocks SWR waiting for quota
+        let mut apikey = sample_account("k1", "api-key", None);
+        apikey.auth_method = Some("apikey".into());
+        assert!(has_cached_quota(std::slice::from_ref(&apikey)));
+        assert!(!has_stale_accounts(std::slice::from_ref(&apikey), 60, now));
+    }
+
+    #[test]
+    fn test_merge_quota_updates_never_resurrects_deleted_or_clobbers_alias_or_new_account() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("registry.json");
+        let now = Utc::now();
+
+        let a1 = sample_account("a1", "alice@example.com", Some("old_alias"));
+        let a2 = sample_account("a2", "bob@example.com", None);
+        save_registry_agy(&path, &[a1.clone(), a2.clone()]).unwrap();
+
+        // Simulate foreground deleting `a2`, renaming `a1` alias -> "new_alias", and adding `a3`
+        let mut a1_fg = a1.clone();
+        a1_fg.alias = Some("new_alias".into());
+        let a3 = sample_account("a3", "carol@example.com", Some("fresh"));
+        save_registry_agy(&path, &[a1_fg, a3]).unwrap();
+
+        // Now stale background worker finishes probing old [a1, a2] and merges quotas
+        let mut a1_bg = a1;
+        a1_bg.plan_tier = Some("Google AI Pro".into());
+        a1_bg.quota = Some(QuotaSnapshot {
+            fetched_at: now,
+            buckets: BTreeMap::new(),
+            reset_credits: None,
+            group_models: BTreeMap::new(),
+        });
+        let mut a2_bg = a2;
+        a2_bg.quota = Some(QuotaSnapshot {
+            fetched_at: now,
+            buckets: BTreeMap::new(),
+            reset_credits: None,
+            group_models: BTreeMap::new(),
+        });
+        merge_quota_updates_agy(&path, &[a1_bg, a2_bg]).unwrap();
+
+        let loaded = load_registry(&path).unwrap();
+        assert_eq!(loaded.agy.len(), 2, "must not resurrect deleted a2 or drop new a3");
+        assert!(loaded.agy.iter().all(|a| a.id != "a2"));
+        assert!(loaded.agy.iter().any(|a| a.id == "a3"));
+        let a1_final = loaded.agy.iter().find(|a| a.id == "a1").unwrap();
+        assert_eq!(a1_final.alias.as_deref(), Some("new_alias"));
+        assert_eq!(a1_final.plan_tier.as_deref(), Some("Google AI Pro"));
+        assert!(a1_final.quota.is_some());
     }
 }

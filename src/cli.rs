@@ -44,7 +44,7 @@ pub enum Commands {
     /// Unified status of currently active Antigravity & Codex sessions
     Status {
         /// Show cached quota immediately without probing/API calls
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         cached: bool,
         /// Use local Codex rollout files instead of ChatGPT usage API
         #[arg(long)]
@@ -320,7 +320,7 @@ pub enum CodexCommands {
     },
     /// Show active Codex session and quota
     Status {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         cached: bool,
         #[arg(long, visible_alias = "skip-api")]
         local: bool,
@@ -393,7 +393,15 @@ where
     let first_arg = vec.get(1).map(String::as_str);
     if matches!(
         first_arg,
-        Some("-V" | "--version" | "completion" | "update" | "_capture" | "agy" | "codex")
+        Some(
+            "-V" | "--version"
+                | "completion"
+                | "update"
+                | "_capture"
+                | "_bg-refresh"
+                | "agy"
+                | "codex"
+        )
     ) {
         return vec;
     }
@@ -477,6 +485,12 @@ mod tests {
 
         let c_help = normalize_multicall_args(["codex-auth", "--help"]);
         assert_eq!(c_help, vec!["codex-auth", "codex", "--help"]);
+
+        let c_bg = normalize_multicall_args([r"C:\bin\codex-auth.exe", "_bg-refresh", "codex"]);
+        assert_eq!(c_bg, vec![r"C:\bin\codex-auth.exe", "_bg-refresh", "codex"]);
+
+        let a_bg = normalize_multicall_args(["agy-auth", "_bg-refresh", "agy"]);
+        assert_eq!(a_bg, vec!["agy-auth", "_bg-refresh", "agy"]);
 
         let main = normalize_multicall_args(["agent-auth", "list"]);
         assert_eq!(main, vec!["agent-auth", "list"]);

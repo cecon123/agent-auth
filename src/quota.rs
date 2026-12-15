@@ -109,7 +109,10 @@ pub fn extract_group_models(description: Option<&str>) -> Vec<String> {
         return Vec::new();
     };
     const PREFIX: &str = "models within this group:";
-    let body = if raw.len() >= PREFIX.len() && raw[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    let body = if raw
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+    {
         raw[PREFIX.len()..].trim()
     } else {
         return Vec::new();
@@ -922,6 +925,16 @@ mod tests {
         let now = Utc::now();
         let err = parse_usage_json_payload("Authentication required.", now).unwrap_err();
         assert!(err.contains("expired") || err.contains("unauthorized"));
+    }
+
+    #[test]
+    fn test_extract_group_models_safe_on_multibyte_utf8() {
+        // Multi-byte UTF-8 characters spanning byte index 25 must never panic
+        assert!(extract_group_models(Some("Các mô hình tiếng Việt rất dài ở đây")).is_empty());
+        assert_eq!(
+            extract_group_models(Some("Models within this group: Gemini 4 Neon")),
+            vec!["Gemini 4 Neon"]
+        );
     }
 
     #[test]

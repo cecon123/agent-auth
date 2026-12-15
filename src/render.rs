@@ -1244,7 +1244,7 @@ pub fn pick_account_interactive(
         let (rows, cols) = term.size();
         // Strictly < terminal width so NO line can ever autowrap and corrupt lines above
         let width = (cols as usize).saturating_sub(1).clamp(30, CARD_WIDTH);
-        let max_visible = (rows as usize).saturating_sub(7).clamp(3, accounts.len());
+        let max_visible = accounts.len().min((rows as usize).saturating_sub(7).max(3)).max(1);
         if cursor < scroll_offset {
             scroll_offset = cursor;
         } else if cursor >= scroll_offset + max_visible {
@@ -1331,7 +1331,7 @@ pub fn pick_accounts_multi_interactive(
     loop {
         let (rows, cols) = term.size();
         let width = (cols as usize).saturating_sub(1).clamp(30, CARD_WIDTH);
-        let max_visible = (rows as usize).saturating_sub(7).clamp(3, accounts.len());
+        let max_visible = accounts.len().min((rows as usize).saturating_sub(7).max(3)).max(1);
         if cursor < scroll_offset {
             scroll_offset = cursor;
         } else if cursor >= scroll_offset + max_visible {

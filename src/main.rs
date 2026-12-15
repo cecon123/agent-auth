@@ -403,6 +403,10 @@ fn run() -> Result<(), String> {
                 let codex_needs_sync =
                     !codex_cached.accounts.is_empty() && !has_cached_quota(&codex_cached.accounts);
                 if agy_needs_sync || codex_needs_sync {
+                    let agy_bg_stale = !agy_needs_sync
+                        && has_stale_accounts(&agy_cached.accounts, AGY_STALE_SECS, now);
+                    let codex_bg_stale = !codex_needs_sync
+                        && has_stale_accounts(&codex_cached.accounts, CODEX_STALE_SECS, now);
                     let spinner = Some(Spinner::start("Checking Antigravity & Codex quotas..."));
                     let (a_res, c_res) = std::thread::scope(|s| {
                         let ha = s.spawn(|| {
@@ -427,6 +431,13 @@ fn run() -> Result<(), String> {
                         )
                     });
                     drop(spinner);
+                    if agy_bg_stale {
+                        spawn_bg_refresh("agy");
+                        bg_triggered = true;
+                    } else if codex_bg_stale {
+                        spawn_bg_refresh("codex");
+                        bg_triggered = true;
+                    }
                     (a_res?, c_res?)
                 } else {
                     let agy_stale = has_stale_accounts(&agy_cached.accounts, AGY_STALE_SECS, now);
@@ -487,10 +498,37 @@ fn run() -> Result<(), String> {
             };
 
             if json {
-                print_json(&serde_json::json!({
-                    "agy": agy_state,
-                    "codex": codex_state,
-                }))?;
+                if active {
+                    let agy_filtered: Vec<&AccountRecord> = agy_state
+                        .accounts
+                        .iter()
+                        .filter(|a| agy_state.active_id.as_deref() == Some(a.id.as_str()))
+                        .collect();
+                    let codex_filtered: Vec<&AccountRecord> = codex_state
+                        .accounts
+                        .iter()
+                        .filter(|a| codex_state.active_id.as_deref() == Some(a.id.as_str()))
+                        .collect();
+                    print_json(&serde_json::json!({
+                        "agy": {
+                            "active_id": agy_state.active_id,
+                            "unsaved_active_email": agy_state.unsaved_active_email,
+                            "accounts": agy_filtered,
+                            "warnings": agy_state.warnings,
+                        },
+                        "codex": {
+                            "active_id": codex_state.active_id,
+                            "unsaved_active_email": codex_state.unsaved_active_email,
+                            "accounts": codex_filtered,
+                            "warnings": codex_state.warnings,
+                        },
+                    }))?;
+                } else {
+                    print_json(&serde_json::json!({
+                        "agy": agy_state,
+                        "codex": codex_state,
+                    }))?;
+                }
                 return Ok(());
             }
 
@@ -731,27 +769,42 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::BgRefresh { target } => {
-            let Some(_lock) = BgRefreshLock::try_acquire(&scratch_root, &target, 60) else {
-                return Ok(());
-            };
             let now = Utc::now();
             match target.as_str() {
                 "agy" => {
-                    let _ = agy.list_state(ListRefreshMode::AutoStale60s, false, now);
+                    if let Some(_lock) = BgRefreshLock::try_acquire(&scratch_root, "agy", 60) {
+                        let _ = agy.list_state(ListRefreshMode::AutoStale60s, false, now);
+                    }
                 }
                 "codex" => {
-                    let _ = codex.list_state(CodexRefreshMode::AutoStale60s, now);
+                    if let Some(_lock) = BgRefreshLock::try_acquire(&scratch_root, "codex", 60) {
+                        let _ = codex.list_state(CodexRefreshMode::AutoStale60s, now);
+                    }
                 }
                 _ => {
+                    // Acquire per-provider locks independently so "all" properly deduplicates
+                    // against concurrent "agy" and "codex" background workers.
+                    let agy_lock = BgRefreshLock::try_acquire(&scratch_root, "agy", 60);
+                    let codex_lock = BgRefreshLock::try_acquire(&scratch_root, "codex", 60);
                     std::thread::scope(|s| {
-                        let ha = s.spawn(|| {
-                            let _ = agy.list_state(ListRefreshMode::AutoStale60s, false, now);
+                        let ha = agy_lock.map(|_l| {
+                            s.spawn(move || {
+                                let _keep = _l;
+                                let _ = agy.list_state(ListRefreshMode::AutoStale60s, false, now);
+                            })
                         });
-                        let hc = s.spawn(|| {
-                            let _ = codex.list_state(CodexRefreshMode::AutoStale60s, now);
+                        let hc = codex_lock.map(|_l| {
+                            s.spawn(move || {
+                                let _keep = _l;
+                                let _ = codex.list_state(CodexRefreshMode::AutoStale60s, now);
+                            })
                         });
-                        let _ = ha.join();
-                        let _ = hc.join();
+                        if let Some(h) = ha {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = hc {
+                            let _ = h.join();
+                        }
                     });
                 }
             }

@@ -341,7 +341,8 @@ pub fn run_codex_headless_login(
 
         if !panel_shown {
             let ready = if device_auth {
-                auth_url.is_some() && device_code.is_some()
+                (auth_url.is_some() && device_code.is_some())
+                    || started.elapsed() >= Duration::from_secs(4)
             } else {
                 auth_url.is_some() || started.elapsed() >= Duration::from_millis(900)
             };
@@ -351,26 +352,40 @@ pub fn run_codex_headless_login(
                     let url = auth_url
                         .as_deref()
                         .unwrap_or("https://auth.openai.com/codex/device");
-                    let code = device_code.as_deref().unwrap_or("...");
-                    let lines = vec![
-                        format!(
-                            "  1. Open:  {}",
-                            paint(url, CYAN, opts)
-                        ),
-                        format!(
-                            "  2. Code:  {}  {}",
-                            paint(code, BOLD_YELLOW, opts),
-                            paint("(expires in 15m)", GRAY, opts)
-                        ),
-                        format!(
-                            "  {}",
-                            paint(
-                                "Press Ctrl+C to cancel (your current session stays untouched).",
-                                DIM,
-                                opts
-                            )
-                        ),
-                    ];
+                    let lines = if let Some(code) = device_code.as_deref() {
+                        vec![
+                            format!("  1. Open:  {}", paint(url, CYAN, opts)),
+                            format!(
+                                "  2. Code:  {}  {}",
+                                paint(code, BOLD_YELLOW, opts),
+                                paint("(expires in 15m)", GRAY, opts)
+                            ),
+                            format!(
+                                "  {}",
+                                paint(
+                                    "Press Ctrl+C to cancel (your current session stays untouched).",
+                                    DIM,
+                                    opts
+                                )
+                            ),
+                        ]
+                    } else {
+                        let mut fallback = vec![
+                            format!("  Open:  {}", paint(url, CYAN, opts)),
+                            format!(
+                                "  {}",
+                                paint(
+                                    "Waiting for device code · Press Ctrl+C to cancel.",
+                                    DIM,
+                                    opts
+                                )
+                            ),
+                        ];
+                        if let Some(last) = last_lines.last() {
+                            fallback.push(format!("  {}", paint(last, GRAY, opts)));
+                        }
+                        fallback
+                    };
                     print_login_panel("Codex Device Login", &lines, opts);
                     spinner = Some(Spinner::start("Waiting for OpenAI device authorization..."));
                 } else {
@@ -403,6 +418,9 @@ pub fn run_codex_headless_login(
         match guard.0.try_wait() {
             Ok(Some(status)) => {
                 drop(spinner);
+                if cancel.is_cancelled() {
+                    return Ok(HeadlessLoginResult::Cancelled);
+                }
                 // Drain any remaining lines
                 while let Ok(line) = rx.try_recv() {
                     let clean = strip_ansi(&line).trim().to_owned();
