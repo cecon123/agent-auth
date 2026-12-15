@@ -443,21 +443,20 @@ fn install_unix_url_capture_shim(scratch: &Path) -> Result<(PathBuf, PathBuf, Pa
         .map_err(|e| format!("Failed to create login shim dir: {e}"))?;
     let _ = fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700));
 
-    let url_file = scratch.join("oauth-url.txt");
-    let url_part = scratch.join("oauth-url.txt.part");
+    // Append every URL opened by `agy acp` (e.g. agy >=1.5.30 opens a local /onboarding
+    // page first and THEN opens https://accounts.google.com/o/oauth2/auth as a 2nd URL).
+    let url_log = scratch.join("oauth-urls.log");
     let sq = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$1\" > {} && mv {} {}\n",
-        sq(&url_part),
-        sq(&url_part),
-        sq(&url_file)
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> {}\n",
+        sq(&url_log)
     );
     let shim_path = bin_dir.join("xdg-open");
     fs::write(&shim_path, script)
         .map_err(|e| format!("Failed to write URL capture shim: {e}"))?;
     fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("Failed to chmod URL capture shim: {e}"))?;
-    Ok((bin_dir, shim_path, url_file))
+    Ok((bin_dir, shim_path, url_log))
 }
 
 #[cfg(unix)]
@@ -662,7 +661,7 @@ pub fn run_agy_headless_login(
     let auth_started = Instant::now();
     let mut panel_shown = false;
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut browser_opened = false;
+    let mut seen_url_count = 0usize;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut captured_url: Option<String> = None;
     let mut spinner: Option<Spinner> = None;
@@ -675,18 +674,21 @@ pub fn run_agy_headless_login(
         }
 
         #[cfg(unix)]
-        if !browser_opened {
-            if let Ok(raw_url) = fs::read_to_string(&captured_url_file) {
-                let url = raw_url.trim().to_owned();
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    browser_opened = true;
+        if let Ok(raw_log) = fs::read_to_string(&captured_url_file) {
+            let new_urls: Vec<String> = raw_log
+                .lines()
+                .skip(seen_url_count)
+                .map(|l| l.trim().to_owned())
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .collect();
+            if !new_urls.is_empty() {
+                seen_url_count = raw_log.lines().count();
+                for url in new_urls {
                     open_url_in_real_user_browser(&url);
-                    captured_url = Some(url);
+                    captured_url = Some(url.clone());
                     if panel_shown {
                         drop(spinner);
-                        if let Some(u) = &captured_url {
-                            println!("  {} {}", paint("Fallback URL:", GRAY, opts), paint(u, DIM, opts));
-                        }
+                        println!("  {} {}", paint("Browser URL:", GRAY, opts), paint(&url, DIM, opts));
                         spinner = Some(Spinner::start("Waiting for Google sign-in..."));
                     }
                 }
@@ -694,7 +696,7 @@ pub fn run_agy_headless_login(
         }
 
         if !panel_shown
-            && (browser_opened || auth_started.elapsed() >= Duration::from_millis(1200))
+            && (seen_url_count > 0 || auth_started.elapsed() >= Duration::from_millis(1200))
         {
             panel_shown = true;
             let lines = vec![
@@ -750,13 +752,25 @@ pub fn run_agy_headless_login(
         return Err(format!("Antigravity login failed: {msg}"));
     }
 
-    let token_path = gemini_dir
-        .join("antigravity-acp")
-        .join("antigravity-oauth-token");
-    if !token_path.is_file() {
+    let token_candidates = [
+        gemini_dir
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+        scratch
+            .path()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+        scratch
+            .path()
+            .join(".gemini")
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+    ];
+    let Some(token_path) = token_candidates.into_iter().find(|p| p.is_file()) else {
         // E.g. if platform keyring unexpectedly short-circuited without writing isolated file
         return Ok(HeadlessLoginResult::FallbackInteractive);
-    }
+    };
     let credential_raw = fs::read_to_string(&token_path)
         .map_err(|e| format!("Failed reading new Antigravity token: {e}"))?;
     let plan_tier = auth_resp
@@ -847,5 +861,37 @@ mod tests {
             Some("https://auth.openai.com/oauth/authorize?client_id=abc&state=xyz")
         );
         assert_eq!(extract_device_code(browser_err), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_url_capture_shim_records_multiple_urls_in_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_bin_dir, shim_path, url_log) = install_unix_url_capture_shim(tmp.path()).unwrap();
+
+        let status1 = Command::new(&shim_path)
+            .arg("http://127.0.0.1:42931/onboarding?login=true&acpOnboarding=1")
+            .status()
+            .unwrap();
+        assert!(status1.success());
+
+        let status2 = Command::new(&shim_path)
+            .arg("https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz")
+            .status()
+            .unwrap();
+        assert!(status2.success());
+
+        let lines: Vec<String> = fs::read_to_string(&url_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "http://127.0.0.1:42931/onboarding?login=true&acpOnboarding=1",
+                "https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz",
+            ]
+        );
     }
 }

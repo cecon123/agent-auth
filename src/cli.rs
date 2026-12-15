@@ -124,6 +124,10 @@ pub enum Commands {
     /// Internal helper used by agy --settings statusLine to capture JSON atomically
     #[command(name = "_capture", hide = true)]
     Capture { output: PathBuf },
+
+    /// Internal detached background quota refresh worker (Stale-While-Revalidate)
+    #[command(name = "_bg-refresh", hide = true)]
+    BgRefresh { target: String },
 }
 
 #[derive(Debug, Subcommand)]

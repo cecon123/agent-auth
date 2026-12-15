@@ -290,35 +290,44 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
                 let api = self.api;
                 let need_name = job.need_account_name;
                 let h = s.spawn(move || {
-                    let (usage_res, credits_opt, account_name) = std::thread::scope(|inner| {
+                    let (usage_res, account_name) = std::thread::scope(|inner| {
                         let h_usage = inner.spawn(|| api.fetch_usage(&at, &aid, now));
-                        let h_credits = inner.spawn(|| api.fetch_reset_credits(&at, &aid));
                         let h_name = need_name.then(|| inner.spawn(|| api.fetch_account_name(&at, &aid)));
 
                         let usage = match h_usage.join() {
                             Ok(r) => r,
                             Err(_) => Err("usage worker panicked".into()),
                         };
-                        let credits = h_credits.join().ok().and_then(|r| r.ok());
                         let name = h_name
                             .and_then(|hn| hn.join().ok())
                             .and_then(|r| r.ok())
                             .flatten();
-                        (usage, credits, name)
+                        (usage, name)
                     });
                     let mut fetched = usage_res?;
-                    if let Some(credits) = credits_opt {
-                        let avail = credits.available_count.or_else(|| {
-                            fetched
-                                .quota
-                                .reset_credits
-                                .as_ref()
-                                .and_then(|r| r.available_count)
-                        });
-                        fetched.quota.reset_credits = Some(crate::store::ResetCreditsSummary {
-                            available_count: avail,
-                            cards: credits.cards,
-                        });
+                    // Skip the extra /rate-limit-reset-credits round-trip when /usage already
+                    // reports 0 available credits — halves HTTP requests on typical accounts.
+                    let has_reset_credits = fetched
+                        .quota
+                        .reset_credits
+                        .as_ref()
+                        .and_then(|r| r.available_count)
+                        .unwrap_or(0)
+                        > 0;
+                    if has_reset_credits {
+                        if let Ok(credits) = api.fetch_reset_credits(&at, &aid) {
+                            let avail = credits.available_count.or_else(|| {
+                                fetched
+                                    .quota
+                                    .reset_credits
+                                    .as_ref()
+                                    .and_then(|r| r.available_count)
+                            });
+                            fetched.quota.reset_credits = Some(crate::store::ResetCreditsSummary {
+                                available_count: avail,
+                                cards: credits.cards,
+                            });
+                        }
                     }
                     Ok((fetched, account_name))
                 });

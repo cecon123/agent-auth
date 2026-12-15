@@ -281,6 +281,71 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+pub fn has_cached_quota(accounts: &[AccountRecord]) -> bool {
+    !accounts.is_empty() && accounts.iter().any(|a| a.quota.is_some())
+}
+
+pub fn has_stale_accounts(
+    accounts: &[AccountRecord],
+    ttl_secs: i64,
+    now: DateTime<Utc>,
+) -> bool {
+    accounts.iter().any(|a| {
+        a.auth_method.as_deref() != Some("apikey")
+            && a.quota
+                .as_ref()
+                .map(|q| (now - q.fetched_at).num_seconds() > ttl_secs)
+                .unwrap_or(true)
+    })
+}
+
+pub struct BgRefreshLock(PathBuf);
+
+impl BgRefreshLock {
+    /// Atomically acquires a per-target lockfile so concurrent background refreshes deduplicate.
+    /// Automatically reclaims locks older than `stale_after_secs` from crashed processes.
+    pub fn try_acquire(lock_dir: &Path, target: &str, stale_after_secs: u64) -> Option<Self> {
+        let _ = fs::create_dir_all(lock_dir);
+        let lock_path = lock_dir.join(format!(".bg-refresh-{target}.lock"));
+        for attempt in 0..2 {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Some(Self(lock_path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                    let is_stale = fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                        .map(|age| age.as_secs() >= stale_after_secs)
+                        .unwrap_or(false);
+                    if is_stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for BgRefreshLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 pub fn load_registry(path: &Path) -> Result<Registry, String> {
     if !path.exists() {
         return Ok(Registry::default());
@@ -590,5 +655,44 @@ mod tests {
         assert_eq!(paths.codex_auth_file, codex.join("auth.json"));
         assert_eq!(paths.codex_accounts_dir, codex.join("accounts"));
         assert_eq!(paths.codex_sessions_dir, codex.join("sessions"));
+    }
+
+    #[test]
+    fn test_bg_refresh_lock_deduplicates_and_reclaims_stale() {
+        let tmp = TempDir::new().unwrap();
+        let lock1 = BgRefreshLock::try_acquire(tmp.path(), "agy", 60);
+        assert!(lock1.is_some());
+        // Second acquire while active must fail cleanly
+        assert!(BgRefreshLock::try_acquire(tmp.path(), "agy", 60).is_none());
+        // Releasing first lock allows immediate re-acquire
+        drop(lock1);
+        let lock2 = BgRefreshLock::try_acquire(tmp.path(), "agy", 60);
+        assert!(lock2.is_some());
+        // With stale_after_secs == 0, an existing lock is reclaimed cleanly
+        let lock3 = BgRefreshLock::try_acquire(tmp.path(), "agy", 0);
+        assert!(lock3.is_some());
+        drop(lock3);
+        drop(lock2);
+    }
+
+    #[test]
+    fn test_swr_cached_and_stale_helpers() {
+        let now = Utc::now();
+        let mut a = sample_account("a1", "a@example.com", None);
+        assert!(!has_cached_quota(std::slice::from_ref(&a)));
+        assert!(has_stale_accounts(std::slice::from_ref(&a), 60, now));
+
+        a.quota = Some(QuotaSnapshot {
+            fetched_at: now - chrono::Duration::seconds(30),
+            buckets: BTreeMap::new(),
+            reset_credits: None,
+            group_models: BTreeMap::new(),
+        });
+        assert!(has_cached_quota(std::slice::from_ref(&a)));
+        assert!(!has_stale_accounts(std::slice::from_ref(&a), 60, now));
+
+        a.quota.as_mut().unwrap().fetched_at = now - chrono::Duration::seconds(120);
+        assert!(has_cached_quota(std::slice::from_ref(&a)));
+        assert!(has_stale_accounts(std::slice::from_ref(&a), 60, now));
     }
 }

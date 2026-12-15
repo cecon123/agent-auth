@@ -16,14 +16,57 @@ use agent_auth::render::{
     render_section_header,
 };
 use agent_auth::secret::platform_secret_store;
-use agent_auth::store::{AccountRecord, ConfigPaths};
+use agent_auth::store::{
+    AccountRecord, BgRefreshLock, ConfigPaths, has_cached_quota, has_stale_accounts,
+};
 use agent_auth::update::run_update;
 use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, Parser};
 use dialoguer::Confirm;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+
+const AGY_STALE_SECS: i64 = 180;
+const CODEX_STALE_SECS: i64 = 60;
+
+fn spawn_bg_refresh(target: &str) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["_bg-refresh", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach into its own session so the parent shell prompt returns immediately
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+}
+
+fn print_bg_refresh_note(opts: RenderOptions) {
+    if opts.color {
+        println!("\x1b[90m↻ Refreshing stale quotas in background (pass --refresh to wait)\x1b[0m");
+    } else {
+        println!("↻ Refreshing stale quotas in background (pass --refresh to wait)");
+    }
+}
 
 fn render_opts() -> RenderOptions {
     let no_color = std::env::var_os("NO_COLOR").is_some();
@@ -348,41 +391,100 @@ fn run() -> Result<(), String> {
             force,
             json,
         } => {
-            let agy_mode = if cached {
-                ListRefreshMode::Cached
-            } else if refresh_all {
-                ListRefreshMode::RefreshAll
-            } else if refresh {
-                ListRefreshMode::RefreshActive
+            let explicit_sync = refresh || refresh_all || local;
+            let mut bg_triggered = false;
+            let (agy_state, codex_state) = if !cached && !explicit_sync && !json {
+                // Stale-While-Revalidate: return cached snapshot instantaneously (~10ms) and
+                // refresh stale accounts silently in a detached background worker.
+                let agy_cached = agy.list_state(ListRefreshMode::Cached, false, now)?;
+                let codex_cached = codex.list_state(CodexRefreshMode::Cached, now)?;
+                let agy_needs_sync =
+                    !agy_cached.accounts.is_empty() && !has_cached_quota(&agy_cached.accounts);
+                let codex_needs_sync =
+                    !codex_cached.accounts.is_empty() && !has_cached_quota(&codex_cached.accounts);
+                if agy_needs_sync || codex_needs_sync {
+                    let spinner = Some(Spinner::start("Checking Antigravity & Codex quotas..."));
+                    let (a_res, c_res) = std::thread::scope(|s| {
+                        let ha = s.spawn(|| {
+                            if agy_needs_sync {
+                                agy.list_state(ListRefreshMode::AutoStale60s, force, now)
+                            } else {
+                                Ok(agy_cached)
+                            }
+                        });
+                        let hc = s.spawn(|| {
+                            if codex_needs_sync {
+                                codex.list_state(CodexRefreshMode::AutoStale60s, now)
+                            } else {
+                                Ok(codex_cached)
+                            }
+                        });
+                        (
+                            ha.join()
+                                .unwrap_or_else(|_| Err("Antigravity worker panicked".into())),
+                            hc.join()
+                                .unwrap_or_else(|_| Err("Codex worker panicked".into())),
+                        )
+                    });
+                    drop(spinner);
+                    (a_res?, c_res?)
+                } else {
+                    let agy_stale = has_stale_accounts(&agy_cached.accounts, AGY_STALE_SECS, now);
+                    let codex_stale =
+                        has_stale_accounts(&codex_cached.accounts, CODEX_STALE_SECS, now);
+                    match (agy_stale, codex_stale) {
+                        (true, true) => {
+                            spawn_bg_refresh("all");
+                            bg_triggered = true;
+                        }
+                        (true, false) => {
+                            spawn_bg_refresh("agy");
+                            bg_triggered = true;
+                        }
+                        (false, true) => {
+                            spawn_bg_refresh("codex");
+                            bg_triggered = true;
+                        }
+                        (false, false) => {}
+                    }
+                    (agy_cached, codex_cached)
+                }
             } else {
-                ListRefreshMode::AutoStale60s
-            };
-            let codex_mode = if cached {
-                CodexRefreshMode::Cached
-            } else if local {
-                CodexRefreshMode::Local
-            } else if refresh || refresh_all {
-                CodexRefreshMode::ForceAll
-            } else {
-                CodexRefreshMode::AutoStale60s
-            };
+                let agy_mode = if cached {
+                    ListRefreshMode::Cached
+                } else if refresh_all {
+                    ListRefreshMode::RefreshAll
+                } else if refresh {
+                    ListRefreshMode::RefreshActive
+                } else {
+                    ListRefreshMode::AutoStale60s
+                };
+                let codex_mode = if cached {
+                    CodexRefreshMode::Cached
+                } else if local {
+                    CodexRefreshMode::Local
+                } else if refresh || refresh_all {
+                    CodexRefreshMode::ForceAll
+                } else {
+                    CodexRefreshMode::AutoStale60s
+                };
 
-            let spinner = (!json && !cached)
-                .then(|| Spinner::start("Checking Antigravity & Codex quotas..."));
-            let (agy_state_res, codex_state_res) = std::thread::scope(|s| {
-                let h_agy = s.spawn(|| agy.list_state(agy_mode, force, now));
-                let h_codex = s.spawn(|| codex.list_state(codex_mode, now));
-                let a = h_agy
-                    .join()
-                    .unwrap_or_else(|_| Err("Antigravity worker panicked".into()));
-                let c = h_codex
-                    .join()
-                    .unwrap_or_else(|_| Err("Codex worker panicked".into()));
-                (a, c)
-            });
-            drop(spinner);
-            let agy_state = agy_state_res?;
-            let codex_state = codex_state_res?;
+                let spinner = (!json && !cached)
+                    .then(|| Spinner::start("Checking Antigravity & Codex quotas..."));
+                let (agy_state_res, codex_state_res) = std::thread::scope(|s| {
+                    let h_agy = s.spawn(|| agy.list_state(agy_mode, force, now));
+                    let h_codex = s.spawn(|| codex.list_state(codex_mode, now));
+                    let a = h_agy
+                        .join()
+                        .unwrap_or_else(|_| Err("Antigravity worker panicked".into()));
+                    let c = h_codex
+                        .join()
+                        .unwrap_or_else(|_| Err("Codex worker panicked".into()));
+                    (a, c)
+                });
+                drop(spinner);
+                (agy_state_res?, codex_state_res?)
+            };
 
             if json {
                 print_json(&serde_json::json!({
@@ -461,6 +563,9 @@ fn run() -> Result<(), String> {
                     )
                 );
                 println!("\nTip: 'agent-auth agy switch' · 'agent-auth codex switch' · 'agent-auth codex import'");
+            }
+            if bg_triggered {
+                print_bg_refresh_note(opts);
             }
         }
 
@@ -625,6 +730,32 @@ fn run() -> Result<(), String> {
                 Err(e) => eprintln!("Note (codex): {e}"),
             }
         }
+        Commands::BgRefresh { target } => {
+            let Some(_lock) = BgRefreshLock::try_acquire(&scratch_root, &target, 60) else {
+                return Ok(());
+            };
+            let now = Utc::now();
+            match target.as_str() {
+                "agy" => {
+                    let _ = agy.list_state(ListRefreshMode::AutoStale60s, false, now);
+                }
+                "codex" => {
+                    let _ = codex.list_state(CodexRefreshMode::AutoStale60s, now);
+                }
+                _ => {
+                    std::thread::scope(|s| {
+                        let ha = s.spawn(|| {
+                            let _ = agy.list_state(ListRefreshMode::AutoStale60s, false, now);
+                        });
+                        let hc = s.spawn(|| {
+                            let _ = codex.list_state(CodexRefreshMode::AutoStale60s, now);
+                        });
+                        let _ = ha.join();
+                        let _ = hc.join();
+                    });
+                }
+            }
+        }
         Commands::Completion { .. } | Commands::Update { .. } | Commands::Capture { .. } => {
             unreachable!()
         }
@@ -649,19 +780,37 @@ fn handle_agy(
             force,
             json,
         } => {
-            let mode = if cached {
-                ListRefreshMode::Cached
-            } else if refresh_all {
-                ListRefreshMode::RefreshAll
-            } else if refresh {
-                ListRefreshMode::RefreshActive
+            let mut bg_triggered = false;
+            let state = if !cached && !refresh && !refresh_all && !json {
+                let cached_state = app.list_state(ListRefreshMode::Cached, false, now)?;
+                if !cached_state.accounts.is_empty() && !has_cached_quota(&cached_state.accounts) {
+                    let spinner = Spinner::start("Checking Antigravity quotas...");
+                    let fresh = app.list_state(ListRefreshMode::AutoStale60s, force, now)?;
+                    drop(spinner);
+                    fresh
+                } else {
+                    if has_stale_accounts(&cached_state.accounts, AGY_STALE_SECS, now) {
+                        spawn_bg_refresh("agy");
+                        bg_triggered = true;
+                    }
+                    cached_state
+                }
             } else {
-                ListRefreshMode::AutoStale60s
+                let mode = if cached {
+                    ListRefreshMode::Cached
+                } else if refresh_all {
+                    ListRefreshMode::RefreshAll
+                } else if refresh {
+                    ListRefreshMode::RefreshActive
+                } else {
+                    ListRefreshMode::AutoStale60s
+                };
+                let spinner = (!json && mode != ListRefreshMode::Cached)
+                    .then(|| Spinner::start("Checking Antigravity quotas..."));
+                let fresh = app.list_state(mode, force, now)?;
+                drop(spinner);
+                fresh
             };
-            let spinner = (!json && mode != ListRefreshMode::Cached)
-                .then(|| Spinner::start("Checking Antigravity quotas..."));
-            let state = app.list_state(mode, force, now)?;
-            drop(spinner);
             if json {
                 if active {
                     let filtered: Vec<&AccountRecord> = state
@@ -712,6 +861,9 @@ fn handle_agy(
                         opts,
                     )
                 );
+            }
+            if bg_triggered {
+                print_bg_refresh_note(opts);
             }
         }
 
@@ -1000,19 +1152,37 @@ fn handle_codex(
             local,
             json,
         } => {
-            let mode = if cached {
-                CodexRefreshMode::Cached
-            } else if local {
-                CodexRefreshMode::Local
-            } else if refresh || refresh_all {
-                CodexRefreshMode::ForceAll
+            let mut bg_triggered = false;
+            let state = if !cached && !local && !refresh && !refresh_all && !json {
+                let cached_state = app.list_state(CodexRefreshMode::Cached, now)?;
+                if !cached_state.accounts.is_empty() && !has_cached_quota(&cached_state.accounts) {
+                    let spinner = Spinner::start("Checking Codex quotas...");
+                    let fresh = app.list_state(CodexRefreshMode::AutoStale60s, now)?;
+                    drop(spinner);
+                    fresh
+                } else {
+                    if has_stale_accounts(&cached_state.accounts, CODEX_STALE_SECS, now) {
+                        spawn_bg_refresh("codex");
+                        bg_triggered = true;
+                    }
+                    cached_state
+                }
             } else {
-                CodexRefreshMode::AutoStale60s
+                let mode = if cached {
+                    CodexRefreshMode::Cached
+                } else if local {
+                    CodexRefreshMode::Local
+                } else if refresh || refresh_all {
+                    CodexRefreshMode::ForceAll
+                } else {
+                    CodexRefreshMode::AutoStale60s
+                };
+                let spinner = (!json && !cached && !local)
+                    .then(|| Spinner::start("Checking Codex quotas..."));
+                let fresh = app.list_state(mode, now)?;
+                drop(spinner);
+                fresh
             };
-            let spinner = (!json && !cached && !local)
-                .then(|| Spinner::start("Checking Codex quotas..."));
-            let state = app.list_state(mode, now)?;
-            drop(spinner);
             if json {
                 if active {
                     let filtered: Vec<&AccountRecord> = state
@@ -1063,6 +1233,9 @@ fn handle_codex(
                         opts,
                     )
                 );
+            }
+            if bg_triggered {
+                print_bg_refresh_note(opts);
             }
         }
 
