@@ -61,7 +61,15 @@ struct RawToken {
 struct RawCredentialMeta {
     id_token_email: Option<String>,
     auth_method: Option<String>,
+    unified: Option<bool>,
     token: Option<RawToken>,
+}
+
+pub fn is_unified_credential(raw: &str) -> bool {
+    serde_json::from_str::<RawCredentialMeta>(raw)
+        .ok()
+        .and_then(|m| m.unified)
+        .unwrap_or(false)
 }
 
 fn sha256_hex(input: &str) -> String {

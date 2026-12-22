@@ -299,10 +299,11 @@ pub fn has_stale_accounts(
 ) -> bool {
     accounts.iter().any(|a| {
         a.auth_method.as_deref() != Some("apikey")
-            && a.quota
-                .as_ref()
-                .map(|q| (now - q.fetched_at).num_seconds() > ttl_secs)
-                .unwrap_or(true)
+            && (a.plan_tier.is_none()
+                || a.quota
+                    .as_ref()
+                    .map(|q| (now - q.fetched_at).num_seconds() > ttl_secs)
+                    .unwrap_or(true))
     })
 }
 
@@ -479,6 +480,7 @@ fn merge_quota_slice(target: &mut [AccountRecord], updates: &[AccountRecord]) {
         let Some(rec) = target.iter_mut().find(|r| r.id == upd.id) else {
             continue;
         };
+        let mut quota_updated = false;
         if let Some(new_q) = &upd.quota {
             let should_take = rec
                 .quota
@@ -487,13 +489,20 @@ fn merge_quota_slice(target: &mut [AccountRecord], updates: &[AccountRecord]) {
                 .unwrap_or(true);
             if should_take {
                 rec.quota = Some(new_q.clone());
+                quota_updated = true;
             }
         }
-        if let Some(tier) = &upd.plan_tier {
-            rec.plan_tier = Some(tier.clone());
-        }
-        if let Some(name) = &upd.account_name {
-            rec.account_name = Some(name.clone());
+        let take_meta = quota_updated || upd.quota.is_none() || rec.plan_tier.is_none();
+        if take_meta {
+            if let Some(tier) = &upd.plan_tier {
+                rec.plan_tier = Some(tier.clone());
+                if matches!(tier.as_str(), "Free" | "Plus" | "Pro") && upd.account_name.is_none() {
+                    rec.account_name = None;
+                }
+            }
+            if let Some(name) = &upd.account_name {
+                rec.account_name = Some(name.clone());
+            }
         }
         if rec.email.starts_with("anon-") && !upd.email.starts_with("anon-") {
             rec.email = upd.email.clone();

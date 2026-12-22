@@ -514,8 +514,9 @@ fn apply_isolated_agy_env(cmd: &mut Command, tmp_home: &Path) {
         cmd.env("LOCALAPPDATA", tmp_home.join("AppData").join("Local"));
     }
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-    // Forces `agy` to read the isolated file token instead of the shared OS keyring,
-    // allowing parallel multi-account probes with zero keyring swapping.
+    // Forces `agy` (both >=1.6 CLI and legacy ACP) to read the isolated file token instead of
+    // the shared OS keyring, allowing parallel multi-account probes with zero keyring swapping.
+    cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
     cmd.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
 }
@@ -579,6 +580,29 @@ fn run_command_with_timeout(
     Ok((exit_code, stdout, stderr))
 }
 
+pub fn parse_acp_tier_from_response(resp: &serde_json::Value) -> Option<String> {
+    if let Some(name) = resp
+        .pointer("/result/_meta/antigravity/tier/name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    let tier_id = resp
+        .pointer("/result/_meta/antigravity/tier/id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mapped = match tier_id.to_ascii_lowercase().as_str() {
+        "free-tier" | "starter-tier" => "Antigravity Starter Quota",
+        "g1-pro-tier" | "pro-tier" => "Google AI Pro",
+        "g1-ultra-tier" | "ultra-tier" => "Google AI Ultra",
+        _ => tier_id,
+    };
+    Some(mapped.to_owned())
+}
+
 fn probe_acp_tier_isolated(
     credential_raw: &str,
     tmp_root: &Path,
@@ -617,7 +641,7 @@ fn probe_acp_tier_isolated(
         }
     });
 
-    let deadline = Instant::now() + timeout.min(Duration::from_secs(6));
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(10));
     let send = |stdin: &mut std::process::ChildStdin, msg: serde_json::Value| -> bool {
         writeln!(stdin, "{msg}").and_then(|_| stdin.flush()).is_ok()
     };
@@ -668,12 +692,7 @@ fn probe_acp_tier_isolated(
         return None;
     }
     let auth_resp = read_for_id(2, deadline)?;
-    auth_resp
-        .pointer("/result/_meta/antigravity/tier/name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    parse_acp_tier_from_response(&auth_resp)
 }
 
 fn build_agy_probe_command(settings: &str) -> CommandBuilder {
@@ -739,9 +758,24 @@ impl QuotaProber for AgyPtyProber {
 
         let (usage_res, tier_opt) = std::thread::scope(|s| {
             let h_usage = s.spawn(move || {
-                let mut cmd = new_agy_std_command(&["-p", "/usage", "--output-format", "json"]);
+                // Prefer native `agy usage --json` (faster in agy >=1.6), falling back to
+                // `agy -p /usage --output-format json` for older CLI versions.
+                let mut cmd = new_agy_std_command(&["usage", "--json"]);
                 apply_isolated_agy_env(&mut cmd, tmp_path);
                 let (code, stdout, stderr) = run_command_with_timeout(cmd, timeout)?;
+                let err_lower = stderr.to_ascii_lowercase();
+                let need_legacy = stdout.trim().is_empty()
+                    && (err_lower.contains("unknown")
+                        || err_lower.contains("flag provided but not defined")
+                        || err_lower.contains("usage of agy"));
+                let (code, stdout, stderr) = if need_legacy {
+                    let mut legacy_cmd =
+                        new_agy_std_command(&["-p", "/usage", "--output-format", "json"]);
+                    apply_isolated_agy_env(&mut legacy_cmd, tmp_path);
+                    run_command_with_timeout(legacy_cmd, timeout)?
+                } else {
+                    (code, stdout, stderr)
+                };
                 if stdout.trim().is_empty() {
                     let msg = stderr
                         .lines()
@@ -765,11 +799,18 @@ impl QuotaProber for AgyPtyProber {
         });
 
         let quota = usage_res?;
-        let refreshed_credential_raw = fs::read_to_string(&token_path)
-            .ok()
-            .filter(|updated| {
-                updated != credential_raw
-                    && serde_json::from_str::<serde_json::Value>(updated).is_ok()
+        let unified_token_path = tmp
+            .0
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified");
+        let refreshed_credential_raw = [unified_token_path, token_path]
+            .into_iter()
+            .find_map(|p| {
+                fs::read_to_string(&p).ok().filter(|updated| {
+                    updated != credential_raw
+                        && serde_json::from_str::<serde_json::Value>(updated).is_ok()
+                })
             });
 
         let email = refreshed_credential_raw
@@ -1021,5 +1062,39 @@ mod tests {
 
         let unix = format_capture_command("/tmp/my bin/agy-auth", "/tmp/a'b/out.json", false);
         assert_eq!(unix, "'/tmp/my bin/agy-auth' _capture '/tmp/a'\\''b/out.json'");
+    }
+
+    #[test]
+    fn test_parse_acp_tier_from_response_prefers_name_and_maps_id_fallback() {
+        let with_name = serde_json::json!({
+            "result": { "_meta": { "antigravity": { "tier": {
+                "name": "Antigravity Starter Quota",
+                "id": "free-tier"
+            }}}}
+        });
+        assert_eq!(
+            parse_acp_tier_from_response(&with_name).as_deref(),
+            Some("Antigravity Starter Quota")
+        );
+
+        let id_only = serde_json::json!({
+            "result": { "_meta": { "antigravity": { "tier": {
+                "id": "free-tier"
+            }}}}
+        });
+        assert_eq!(
+            parse_acp_tier_from_response(&id_only).as_deref(),
+            Some("Antigravity Starter Quota")
+        );
+
+        let pro_id_only = serde_json::json!({
+            "result": { "_meta": { "antigravity": { "tier": {
+                "id": "g1-pro-tier"
+            }}}}
+        });
+        assert_eq!(
+            parse_acp_tier_from_response(&pro_id_only).as_deref(),
+            Some("Google AI Pro")
+        );
     }
 }

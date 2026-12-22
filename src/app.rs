@@ -1,11 +1,12 @@
 use crate::credential::{
-    TokenStatus, decode_bundle, encode_bundle, parse_credential, token_status,
+    TokenStatus, decode_bundle, encode_bundle, is_unified_credential, parse_credential,
+    token_status,
 };
 use crate::desktop::{DesktopControl, RestartOutcome};
 use crate::quota::QuotaProber;
 use crate::secret::{
-    ACTIVE_LABEL, ACTIVE_SERVICE, ACTIVE_USERNAME, MANAGED_SERVICE, Provider, SecretStore,
-    managed_username,
+    ACTIVE_LABEL, ACTIVE_LABEL_UNIFIED, ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_USERNAME_UNIFIED,
+    MANAGED_SERVICE, Provider, SecretStore, managed_username,
 };
 use crate::store::{
     AccountRecord, ConfigPaths, QuotaSnapshot, Registry, atomic_write_private, load_registry,
@@ -188,6 +189,7 @@ pub struct StatusReport {
 
 pub struct LoginPrep {
     pub previous_active_raw: Option<String>,
+    pub previous_was_unified: bool,
     pub previous_user_scope: Option<String>,
     pub previous_account_id: Option<String>,
     pub previous_refresh_hash: Option<String>,
@@ -229,10 +231,75 @@ fn agy_key(account_id: &str) -> String {
     managed_username(Provider::Agy, account_id)
 }
 
+fn read_active_secret_with_slot<S: SecretStore>(
+    secrets: &S,
+) -> Result<Option<(String, bool)>, String> {
+    if let Some(raw) = secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME_UNIFIED)? {
+        if !raw.trim().is_empty() {
+            return Ok(Some((raw, true)));
+        }
+    }
+    if let Some(raw) = secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME)? {
+        if !raw.trim().is_empty() {
+            return Ok(Some((raw, false)));
+        }
+    }
+    Ok(None)
+}
+
+fn read_active_secret<S: SecretStore>(secrets: &S) -> Result<Option<String>, String> {
+    Ok(read_active_secret_with_slot(secrets)?.map(|(raw, _)| raw))
+}
+
+fn restore_active_secret<S: SecretStore>(
+    secrets: &S,
+    raw: &str,
+    was_unified: bool,
+) -> Result<(), String> {
+    if was_unified {
+        secrets.set(
+            ACTIVE_SERVICE,
+            ACTIVE_USERNAME_UNIFIED,
+            ACTIVE_LABEL_UNIFIED,
+            raw,
+        )
+    } else {
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, raw)
+    }
+}
+
+fn write_active_secret<S: SecretStore>(secrets: &S, raw: &str) -> Result<(), String> {
+    let has_unified = secrets
+        .get(ACTIVE_SERVICE, ACTIVE_USERNAME_UNIFIED)?
+        .is_some();
+    let has_legacy = secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME)?.is_some();
+    if has_unified || is_unified_credential(raw) || !has_legacy {
+        secrets.set(
+            ACTIVE_SERVICE,
+            ACTIVE_USERNAME_UNIFIED,
+            ACTIVE_LABEL_UNIFIED,
+            raw,
+        )?;
+        if has_legacy {
+            secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, raw)?;
+        }
+    } else {
+        secrets.set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, raw)?;
+    }
+    Ok(())
+}
+
+fn delete_active_secret<S: SecretStore>(secrets: &S) -> Result<(), String> {
+    secrets.delete(ACTIVE_SERVICE, ACTIVE_USERNAME_UNIFIED)?;
+    secrets.delete(ACTIVE_SERVICE, ACTIVE_USERNAME)?;
+    Ok(())
+}
+
 struct ActiveSessionGuard<'a, S: SecretStore> {
     secrets: &'a S,
     user_scope_path: &'a std::path::Path,
     original_raw: Option<String>,
+    original_was_unified: bool,
     original_scope: Option<String>,
 }
 
@@ -240,12 +307,10 @@ impl<'a, S: SecretStore> Drop for ActiveSessionGuard<'a, S> {
     fn drop(&mut self) {
         match &self.original_raw {
             Some(raw) => {
-                let _ = self
-                    .secrets
-                    .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, raw);
+                let _ = restore_active_secret(self.secrets, raw, self.original_was_unified);
             }
             None => {
-                let _ = self.secrets.delete(ACTIVE_SERVICE, ACTIVE_USERNAME);
+                let _ = delete_active_secret(self.secrets);
             }
         }
         let _ = write_user_scope(self.user_scope_path, self.original_scope.as_deref());
@@ -290,21 +355,25 @@ pub fn load_t3_instance_hash_map(
 }
 
 fn find_t3_agy_token_in_profile_dir(profile_dir: &Path) -> Option<PathBuf> {
-    let primary = profile_dir
-        .join("antigravity-acp")
-        .join("antigravity-oauth-token");
-    if primary.is_file() {
-        return Some(primary);
-    }
-    let fallback = profile_dir
-        .join("usage-home")
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
-    if fallback.is_file() {
-        return Some(fallback);
-    }
-    None
+    let candidates = [
+        profile_dir
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token-unified"),
+        profile_dir
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+        profile_dir
+            .join("usage-home")
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+        profile_dir
+            .join("usage-home")
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn collect_t3_agy_sources(path: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
@@ -383,14 +452,19 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
     }
 
     fn read_active(&self) -> Result<Option<(String, Option<String>)>, String> {
-        let Some(raw) = self.secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME)? else {
+        let Some(raw) = read_active_secret(self.secrets)? else {
             return Ok(None);
         };
-        if raw.trim().is_empty() {
-            return Ok(None);
-        }
         let scope = read_user_scope(&self.paths.user_scope_file)?;
         Ok(Some((raw, scope)))
+    }
+
+    fn write_active(&self, raw: &str) -> Result<(), String> {
+        write_active_secret(self.secrets, raw)
+    }
+
+    fn delete_active(&self) -> Result<(), String> {
+        delete_active_secret(self.secrets)
     }
 
     fn upsert_credential_into_store(
@@ -466,7 +540,9 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
     fn apply_probe_to_account(&self, rec: &mut AccountRecord) -> Option<String> {
         if self.prober.supports_isolated_parallel() {
-            let need_tier = rec.plan_tier.is_none();
+            // Always refresh tier alongside quota (runs concurrently with /usage) so plan
+            // upgrades/expirations (e.g. Google AI Pro -> Starter Quota) reflect immediately.
+            let need_tier = true;
             let cred_opt = self
                 .read_active()
                 .ok()
@@ -536,7 +612,8 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             .iter()
             .map(|&idx| {
                 let acc = &reg.agy[idx];
-                let need_tier = acc.plan_tier.is_none();
+                // Always probe tier concurrently with usage so expired Pro plans never stay stale
+                let need_tier = true;
                 if active_id.as_deref() == Some(acc.id.as_str()) {
                     if let Some((raw, scope)) = active_pair {
                         return ProbeJob {
@@ -936,12 +1013,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         }
 
         // Write target credential to active slot
-        self.secrets.set(
-            ACTIVE_SERVICE,
-            ACTIVE_USERNAME,
-            ACTIVE_LABEL,
-            &target_bundle.credential_raw,
-        )?;
+        self.write_active(&target_bundle.credential_raw)?;
         write_user_scope(
             &self.paths.user_scope_file,
             target_bundle.user_scope.as_deref(),
@@ -1077,6 +1149,9 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
         // Probe inactive accounts under an RAII rollback guard
         if needs_inactive_swap {
+            let original_was_unified = read_active_secret_with_slot(self.secrets)?
+                .map(|(_, u)| u)
+                .unwrap_or(false);
             let (orig_raw, orig_scope) = match active {
                 Some((r, s)) => (Some(r), s),
                 None => (None, None),
@@ -1085,6 +1160,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                 secrets: self.secrets,
                 user_scope_path: &self.paths.user_scope_file,
                 original_raw: orig_raw,
+                original_was_unified,
                 original_scope: orig_scope,
             };
 
@@ -1109,12 +1185,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
                     }
                 };
 
-                self.secrets.set(
-                    ACTIVE_SERVICE,
-                    ACTIVE_USERNAME,
-                    ACTIVE_LABEL,
-                    &bundle.credential_raw,
-                )?;
+                self.write_active(&bundle.credential_raw)?;
                 write_user_scope(&self.paths.user_scope_file, bundle.user_scope.as_deref())?;
 
                 if let Some(w) = self.apply_probe_to_account(&mut reg.agy[idx]) {
@@ -1304,15 +1375,22 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         }
 
         let desktop_running = self.desktop.detect_pid().is_some();
-        let active = self.read_active()?;
+        let active_with_slot = read_active_secret_with_slot(self.secrets)?;
+        let active_scope = if active_with_slot.is_some() {
+            read_user_scope(&self.paths.user_scope_file)?
+        } else {
+            None
+        };
 
         let mut previous_active_raw = None;
+        let mut previous_was_unified = false;
         let mut previous_user_scope = None;
         let mut previous_account_id = None;
         let mut previous_refresh_hash = None;
         let mut auto_saved_email = None;
 
-        if let Some((raw, scope)) = active {
+        if let Some((raw, was_unified)) = active_with_slot {
+            let scope = active_scope;
             let parsed = parse_credential(&raw);
             let mut reg = load_registry(&self.paths.registry_file)?;
             let (idx, existed) =
@@ -1324,14 +1402,16 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             previous_account_id = Some(parsed.account_id);
             previous_refresh_hash = parsed.refresh_token_hash;
             previous_active_raw = Some(raw);
+            previous_was_unified = was_unified;
             previous_user_scope = scope;
         }
 
-        self.secrets.delete(ACTIVE_SERVICE, ACTIVE_USERNAME)?;
+        self.delete_active()?;
         write_user_scope(&self.paths.user_scope_file, None)?;
 
         Ok(LoginPrep {
             previous_active_raw,
+            previous_was_unified,
             previous_user_scope,
             previous_account_id,
             previous_refresh_hash,
@@ -1342,8 +1422,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
 
     pub fn restore_login(&self, prep: &LoginPrep) -> Result<(), String> {
         if let Some(prev_raw) = &prep.previous_active_raw {
-            self.secrets
-                .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, prev_raw)?;
+            restore_active_secret(self.secrets, prev_raw, prep.previous_was_unified)?;
             write_user_scope(
                 &self.paths.user_scope_file,
                 prep.previous_user_scope.as_deref(),
@@ -1403,8 +1482,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
         save_registry_agy(&self.paths.registry_file, &reg.agy)?;
 
         // Activate newly logged-in account in OS keyring
-        self.secrets
-            .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, new_cred_raw)?;
+        self.write_active(new_cred_raw)?;
         write_user_scope(&self.paths.user_scope_file, None)?;
 
         if fetch_quota {
@@ -1440,8 +1518,7 @@ impl<'a, S: SecretStore, D: DesktopControl, Q: QuotaProber> App<'a, S, D, Q> {
             // Cancelled before completing login -> restore previous session
             if let Some(prev_raw) = prep.previous_active_raw {
                 let prev_email = parse_credential(&prev_raw).email;
-                self.secrets
-                    .set(ACTIVE_SERVICE, ACTIVE_USERNAME, ACTIVE_LABEL, &prev_raw)?;
+                restore_active_secret(self.secrets, &prev_raw, prep.previous_was_unified)?;
                 write_user_scope(
                     &self.paths.user_scope_file,
                     prep.previous_user_scope.as_deref(),
@@ -2274,5 +2351,137 @@ mod tests {
             .unwrap();
         assert!(state.accounts.is_empty());
         assert!(state.warnings.is_empty());
+    }
+
+    struct DowngradingParallelProber {
+        tier_to_return: String,
+    }
+
+    impl QuotaProber for DowngradingParallelProber {
+        fn supports_isolated_parallel(&self) -> bool {
+            true
+        }
+
+        fn probe_active(&self) -> Result<ProbeResult, String> {
+            Err("unused".into())
+        }
+
+        fn probe_credential(
+            &self,
+            credential_raw: &str,
+            need_tier: bool,
+        ) -> Result<ProbeResult, String> {
+            assert!(need_tier, "refresh must re-probe tier so expired Pro plans downgrade");
+            let parsed = parse_credential(credential_raw);
+            let mut buckets = BTreeMap::new();
+            buckets.insert(
+                "gemini-weekly".into(),
+                QuotaBucket {
+                    remaining_fraction: Some(1.0),
+                    remaining_amount: None,
+                    reset_time: None,
+                    reset_in_seconds: Some(3600),
+                    disabled: false,
+                },
+            );
+            Ok(ProbeResult {
+                email: parsed.email,
+                plan_tier: Some(self.tier_to_return.clone()),
+                quota: QuotaSnapshot {
+                    fetched_at: Utc::now(),
+                    buckets,
+                    reset_credits: None,
+                    group_models: BTreeMap::new(),
+                },
+                refreshed_credential_raw: None,
+            })
+        }
+    }
+
+    #[test]
+    fn test_refresh_updates_downgraded_pro_tier_to_starter_quota() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().join("cfg"));
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let pro_prober = DowngradingParallelProber {
+            tier_to_return: "Google AI Pro".into(),
+        };
+        let app_pro = App::new(paths.clone(), &secrets, &desktop, &pro_prober);
+
+        let alice = cred_json("alice@gmail.com", "ya29.a", "1//rt_a");
+        secrets
+            .set(
+                ACTIVE_SERVICE,
+                ACTIVE_USERNAME_UNIFIED,
+                ACTIVE_LABEL_UNIFIED,
+                &alice,
+            )
+            .unwrap();
+        let saved = app_pro.save_current(None, true, now()).unwrap();
+        assert_eq!(saved.account.plan_tier.as_deref(), Some("Google AI Pro"));
+
+        // Subscription expires -> next refresh must re-probe tier and overwrite Pro with Starter
+        let starter_prober = DowngradingParallelProber {
+            tier_to_return: "Antigravity Starter Quota".into(),
+        };
+        let app_free = App::new(paths.clone(), &secrets, &desktop, &starter_prober);
+        let summary = app_free.refresh(None, true, false, now()).unwrap();
+        assert_eq!(summary.refreshed_emails, vec!["alice@gmail.com"]);
+
+        let reg = load_registry(&paths.registry_file).unwrap();
+        assert_eq!(
+            reg.agy[0].plan_tier.as_deref(),
+            Some("Antigravity Starter Quota")
+        );
+    }
+
+    #[test]
+    fn test_unified_active_slot_used_for_login_save_and_switch() {
+        let tmp = TempDir::new().unwrap();
+        let paths = ConfigPaths::from_config_root(tmp.path().join("cfg"));
+        let secrets = MemorySecretStore::new();
+        let desktop = MockDesktop::stopped();
+        let prober = MockProber { secrets: &secrets };
+        let app = App::new(paths.clone(), &secrets, &desktop, &prober);
+
+        let alice_unified = serde_json::json!({
+            "token": {
+                "access_token": "ya29.a",
+                "token_type": "Bearer",
+                "refresh_token": "1//rt_a",
+                "expiry": "2026-12-01T22:00:00Z"
+            },
+            "auth_method": "consumer",
+            "unified": true,
+            "id_token_email": "alice@gmail.com"
+        })
+        .to_string();
+        let bob_legacy = cred_json("bob@gmail.com", "ya29.b", "1//rt_b");
+
+        // Fresh keyring -> complete_isolated_login writes to `antigravity-unified`
+        app.complete_isolated_login(&alice_unified, Some("Google AI Pro".into()), None, false, false, now())
+            .unwrap();
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME_UNIFIED).unwrap().as_deref(),
+            Some(alice_unified.as_str())
+        );
+
+        // Save second legacy credential and switch to it -> still updates `antigravity-unified`
+        app.complete_isolated_login(&bob_legacy, Some("Antigravity Starter Quota".into()), None, false, false, now())
+            .unwrap();
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME_UNIFIED).unwrap().as_deref(),
+            Some(bob_legacy.as_str())
+        );
+
+        app.switch_to("1", false, false, now()).unwrap();
+        assert_eq!(
+            secrets.get(ACTIVE_SERVICE, ACTIVE_USERNAME_UNIFIED).unwrap().as_deref(),
+            Some(alice_unified.as_str())
+        );
+        let status = app.status(true, now()).unwrap();
+        assert!(status.active_managed);
+        assert_eq!(status.active_email.as_deref(), Some("alice@gmail.com"));
     }
 }

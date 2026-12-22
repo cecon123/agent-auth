@@ -356,6 +356,9 @@ impl<'a, S: SecretStore + Sync, A: CodexApi> CodexApp<'a, S, A> {
             match res {
                 Ok((fetched, acc_name)) => {
                     if let Some(tier) = fetched.plan_tier {
+                        if matches!(tier.as_str(), "Free" | "Plus" | "Pro") && acc_name.is_none() {
+                            reg.codex[idx].account_name = None;
+                        }
                         reg.codex[idx].plan_tier = Some(tier);
                     }
                     if let Some(name) = acc_name {

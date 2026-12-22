@@ -558,10 +558,285 @@ fn apply_isolated_agy_login_env(
     #[cfg(not(unix))]
     let _ = existing_path;
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
 }
 
+fn is_no_browser_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no browser")
+        || lower.contains("manual code entry")
+        || lower.contains("remote ssh session")
+        || lower.contains("remote (ssh)")
+        || lower.contains("browser sign-in isn't available")
+}
+
+fn is_remote_headless_session() -> bool {
+    let has_ssh = std::env::var_os("SSH_CONNECTION")
+        .filter(|v| !v.is_empty())
+        .is_some()
+        || std::env::var_os("SSH_TTY")
+            .filter(|v| !v.is_empty())
+            .is_some();
+    if has_ssh {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("DISPLAY")
+            .filter(|v| !v.is_empty())
+            .is_some()
+            || std::env::var_os("WAYLAND_DISPLAY")
+                .filter(|v| !v.is_empty())
+                .is_some();
+        if !has_display {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn find_isolated_agy_token_file(
+    scratch: &Path,
+    gemini_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = vec![
+        scratch
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+        scratch
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+    ];
+    if let Some(gdir) = gemini_dir {
+        candidates.push(
+            gdir.join("antigravity-acp")
+                .join("antigravity-oauth-token-unified"),
+        );
+        candidates.push(gdir.join("antigravity-acp").join("antigravity-oauth-token"));
+    }
+    candidates.push(
+        scratch
+            .join(".gemini")
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token-unified"),
+    );
+    candidates.push(
+        scratch
+            .join(".gemini")
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+    );
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Primary Antigravity login path for `agy >= 1.6`: runs `agy login` directly in an isolated
+/// scratch directory (opens Google OAuth immediately with zero onboarding SPA or ACP server boot).
+/// Returns `Ok(None)` only when the installed `agy` CLI does not support the `login` subcommand.
+fn run_agy_cli_login(
+    scratch_parent: &Path,
+    opts: RenderOptions,
+) -> Result<Option<HeadlessLoginResult>, String> {
+    let scratch = ScratchDir::create(scratch_parent, "agy-login")?;
+
+    #[cfg(unix)]
+    let (shim_bin_dir, shim_path, captured_url_file) =
+        install_unix_url_capture_shim(scratch.path())?;
+
+    let mut cmd = build_cli_command("agy", &["login"]);
+    #[cfg(unix)]
+    apply_isolated_agy_login_env(&mut cmd, scratch.path(), Some((&shim_bin_dir, &shim_path)));
+    #[cfg(not(unix))]
+    apply_isolated_agy_login_env(&mut cmd, scratch.path());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut guard = ChildGuard(cmd.spawn().map_err(|e| {
+        format!("Failed to launch 'agy' (is Antigravity CLI installed and on PATH?): {e}")
+    })?);
+
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(stdout) = guard.0.stdout.take() {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let _ = tx_out.send(line);
+            }
+        });
+    }
+    if let Some(stderr) = guard.0.stderr.take() {
+        let tx_err = tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let _ = tx_err.send(line);
+            }
+        });
+    }
+    drop(tx);
+
+    let cancel = LoginCancelGuard::install();
+    let started = Instant::now();
+    let mut panel_shown = false;
+    let mut spinner: Option<Spinner> = None;
+    let mut opened_urls: Vec<String> = Vec::new();
+    let mut last_lines: Vec<String> = Vec::new();
+    #[cfg(unix)]
+    let mut seen_url_count = 0usize;
+
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            let clean = strip_ansi(&line).trim().to_owned();
+            if !clean.is_empty() {
+                if is_no_browser_message(&clean) {
+                    drop(spinner);
+                    drop(guard);
+                    return Ok(Some(HeadlessLoginResult::NoBrowser));
+                }
+                last_lines.push(clean);
+                if last_lines.len() > 10 {
+                    last_lines.remove(0);
+                }
+            }
+            if let Some(url) = extract_first_https_url(&line) {
+                if !opened_urls.contains(&url) {
+                    opened_urls.push(url.clone());
+                    #[cfg(unix)]
+                    open_url_in_real_user_browser(&url);
+                    if panel_shown {
+                        drop(spinner);
+                        println!("  {} {}", paint("Browser URL:", GRAY, opts), paint(&url, DIM, opts));
+                        spinner = Some(Spinner::start("Waiting for Google sign-in..."));
+                    }
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        if let Ok(raw_log) = fs::read_to_string(&captured_url_file) {
+            let new_urls: Vec<String> = raw_log
+                .lines()
+                .skip(seen_url_count)
+                .map(|l| l.trim().to_owned())
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .collect();
+            if !new_urls.is_empty() {
+                seen_url_count = raw_log.lines().count();
+                for url in new_urls {
+                    if !opened_urls.contains(&url) {
+                        open_url_in_real_user_browser(&url);
+                        opened_urls.push(url.clone());
+                        if panel_shown {
+                            drop(spinner);
+                            println!(
+                                "  {} {}",
+                                paint("Browser URL:", GRAY, opts),
+                                paint(&url, DIM, opts)
+                            );
+                            spinner = Some(Spinner::start("Waiting for Google sign-in..."));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !panel_shown
+            && (!opened_urls.is_empty() || started.elapsed() >= Duration::from_millis(1200))
+        {
+            panel_shown = true;
+            let lines = vec![
+                "  Browser opened for Google sign-in. Complete login in your browser.".to_owned(),
+                format!(
+                    "  {}",
+                    paint(
+                        "agent-auth will save automatically · Ctrl+C cancels safely.",
+                        DIM,
+                        opts
+                    )
+                ),
+            ];
+            print_login_panel("Antigravity Login", &lines, opts);
+            if let Some(u) = opened_urls.last() {
+                println!("  {} {}", paint("Fallback URL:", GRAY, opts), paint(u, DIM, opts));
+            }
+            spinner = Some(Spinner::start("Waiting for Google sign-in..."));
+        }
+
+        if cancel.is_cancelled() {
+            drop(spinner);
+            drop(guard);
+            return Ok(Some(HeadlessLoginResult::Cancelled));
+        }
+
+        match guard.0.try_wait() {
+            Ok(Some(status)) => {
+                drop(spinner);
+                if cancel.is_cancelled() {
+                    return Ok(Some(HeadlessLoginResult::Cancelled));
+                }
+                while let Ok(line) = rx.try_recv() {
+                    let clean = strip_ansi(&line).trim().to_owned();
+                    if !clean.is_empty() {
+                        last_lines.push(clean);
+                    }
+                }
+                let combined = last_lines.join("\n");
+                if is_no_browser_message(&combined) {
+                    return Ok(Some(HeadlessLoginResult::NoBrowser));
+                }
+                if !status.success() {
+                    // Older `agy` versions (< 1.6) don't have the `login` subcommand; let the
+                    // caller fall back seamlessly to the ACP JSON-RPC login path.
+                    if opened_urls.is_empty() && started.elapsed() < Duration::from_secs(5) {
+                        return Ok(None);
+                    }
+                    let detail = last_lines
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| format!("agy login exited with status {status}"));
+                    if detail.to_ascii_lowercase().contains("cancel") {
+                        return Ok(Some(HeadlessLoginResult::Cancelled));
+                    }
+                    return Err(format!("Antigravity login failed: {detail}"));
+                }
+
+                let Some(token_path) = find_isolated_agy_token_file(scratch.path(), None) else {
+                    return Ok(Some(HeadlessLoginResult::FallbackInteractive));
+                };
+                let credential_raw = fs::read_to_string(&token_path)
+                    .map_err(|e| format!("Failed reading new Antigravity token: {e}"))?;
+                return Ok(Some(HeadlessLoginResult::Completed {
+                    credential_raw,
+                    plan_tier: None,
+                }));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                drop(spinner);
+                return Err(format!("Failed waiting for 'agy login': {e}"));
+            }
+        }
+    }
+}
+
 pub fn run_agy_headless_login(
+    scratch_parent: &Path,
+    opts: RenderOptions,
+) -> Result<HeadlessLoginResult, String> {
+    if is_remote_headless_session() {
+        return Ok(HeadlessLoginResult::NoBrowser);
+    }
+    if let Some(res) = run_agy_cli_login(scratch_parent, opts)? {
+        return Ok(res);
+    }
+    run_agy_acp_login(scratch_parent, opts)
+}
+
+fn run_agy_acp_login(
     scratch_parent: &Path,
     opts: RenderOptions,
 ) -> Result<HeadlessLoginResult, String> {
@@ -770,33 +1045,13 @@ pub fn run_agy_headless_login(
         return Err(format!("Antigravity login failed: {msg}"));
     }
 
-    let token_candidates = [
-        gemini_dir
-            .join("antigravity-acp")
-            .join("antigravity-oauth-token"),
-        scratch
-            .path()
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token"),
-        scratch
-            .path()
-            .join(".gemini")
-            .join("antigravity-acp")
-            .join("antigravity-oauth-token"),
-    ];
-    let Some(token_path) = token_candidates.into_iter().find(|p| p.is_file()) else {
+    let Some(token_path) = find_isolated_agy_token_file(scratch.path(), Some(&gemini_dir)) else {
         // E.g. if platform keyring unexpectedly short-circuited without writing isolated file
         return Ok(HeadlessLoginResult::FallbackInteractive);
     };
     let credential_raw = fs::read_to_string(&token_path)
         .map_err(|e| format!("Failed reading new Antigravity token: {e}"))?;
-    let plan_tier = auth_resp
-        .pointer("/result/_meta/antigravity/tier/name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let plan_tier = crate::quota::parse_acp_tier_from_response(&auth_resp);
 
     Ok(HeadlessLoginResult::Completed {
         credential_raw,
@@ -804,9 +1059,42 @@ pub fn run_agy_headless_login(
     })
 }
 
-/// Headless SSH/no-browser fallback using `agy acp --login` (paste OAuth URL/code, still no TUI!).
+/// Headless SSH/no-browser fallback using `agy login --no-browser` (with legacy `agy acp --login`
+/// fallback for older `agy` versions).
 pub fn run_agy_terminal_code_login(scratch_parent: &Path) -> Result<HeadlessLoginResult, String> {
     let scratch = ScratchDir::create(scratch_parent, "agy-code-login")?;
+
+    // Prefer `agy login --no-browser` (agy >= 1.6)
+    let started = Instant::now();
+    let mut cli_cmd = build_cli_command("agy", &["login", "--no-browser"]);
+    #[cfg(unix)]
+    apply_isolated_agy_login_env(&mut cli_cmd, scratch.path(), None);
+    #[cfg(not(unix))]
+    apply_isolated_agy_login_env(&mut cli_cmd, scratch.path());
+    cli_cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let cli_status = cli_cmd
+        .status()
+        .map_err(|e| format!("Failed to launch 'agy login --no-browser': {e}"))?;
+    if cli_status.success() {
+        if let Some(token_path) = find_isolated_agy_token_file(scratch.path(), None) {
+            let credential_raw = fs::read_to_string(&token_path)
+                .map_err(|e| format!("Failed reading new Antigravity token: {e}"))?;
+            return Ok(HeadlessLoginResult::Completed {
+                credential_raw,
+                plan_tier: None,
+            });
+        }
+    }
+    // If `agy login --no-browser` ran for >=2s, the user cancelled or failed interactively.
+    if started.elapsed() >= Duration::from_secs(2) {
+        return Ok(HeadlessLoginResult::Cancelled);
+    }
+
+    // Legacy fallback for older `agy` versions without `agy login --no-browser`
     let gemini_dir = scratch.path().join("gemini");
     fs::create_dir_all(&gemini_dir)
         .map_err(|e| format!("Failed to create isolated agy login dir: {e}"))?;
@@ -838,12 +1126,9 @@ pub fn run_agy_terminal_code_login(scratch_parent: &Path) -> Result<HeadlessLogi
         return Ok(HeadlessLoginResult::Cancelled);
     }
 
-    let token_path = gemini_dir
-        .join("antigravity-acp")
-        .join("antigravity-oauth-token");
-    if !token_path.is_file() {
+    let Some(token_path) = find_isolated_agy_token_file(scratch.path(), Some(&gemini_dir)) else {
         return Ok(HeadlessLoginResult::Cancelled);
-    }
+    };
     let credential_raw = fs::read_to_string(&token_path)
         .map_err(|e| format!("Failed reading new Antigravity token: {e}"))?;
     Ok(HeadlessLoginResult::Completed {
@@ -911,5 +1196,32 @@ mod tests {
                 "https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz",
             ]
         );
+    }
+
+    #[test]
+    fn test_find_isolated_agy_token_file_and_no_browser_detection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert_eq!(find_isolated_agy_token_file(tmp.path(), None), None);
+
+        let cli_dir = tmp.path().join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&cli_dir).unwrap();
+        let legacy = cli_dir.join("antigravity-oauth-token");
+        fs::write(&legacy, "{}").unwrap();
+        assert_eq!(
+            find_isolated_agy_token_file(tmp.path(), None).as_deref(),
+            Some(legacy.as_path())
+        );
+
+        let unified = cli_dir.join("antigravity-oauth-token-unified");
+        fs::write(&unified, "{}").unwrap();
+        assert_eq!(
+            find_isolated_agy_token_file(tmp.path(), None).as_deref(),
+            Some(unified.as_path())
+        );
+
+        assert!(is_no_browser_message(
+            "Browser sign-in isn't available here (remote SSH session detected); switching to manual code entry."
+        ));
+        assert!(!is_no_browser_message("Opening your browser to sign in with Google..."));
     }
 }

@@ -4,6 +4,8 @@ use std::sync::Mutex;
 pub const ACTIVE_SERVICE: &str = "gemini";
 pub const ACTIVE_USERNAME: &str = "antigravity";
 pub const ACTIVE_LABEL: &str = "Password for 'antigravity' on 'gemini'";
+pub const ACTIVE_USERNAME_UNIFIED: &str = "antigravity-unified";
+pub const ACTIVE_LABEL_UNIFIED: &str = "Password for 'antigravity-unified' on 'gemini'";
 pub const MANAGED_SERVICE: &str = "agent-auth";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,7 +460,16 @@ mod tests {
         assert_eq!(ACTIVE_SERVICE, "gemini");
         assert_eq!(ACTIVE_USERNAME, "antigravity");
         assert_eq!(ACTIVE_LABEL, "Password for 'antigravity' on 'gemini'");
+        assert_eq!(ACTIVE_USERNAME_UNIFIED, "antigravity-unified");
+        assert_eq!(
+            ACTIVE_LABEL_UNIFIED,
+            "Password for 'antigravity-unified' on 'gemini'"
+        );
         assert_eq!(windows_target_name("gemini", "antigravity"), "gemini:antigravity");
+        assert_eq!(
+            windows_target_name("gemini", "antigravity-unified"),
+            "gemini:antigravity-unified"
+        );
     }
 
     #[test]
